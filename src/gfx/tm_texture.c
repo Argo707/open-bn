@@ -226,17 +226,27 @@ int tmChainTexture(TmHandle h)
 		if (clut != 0)
 			allocB = clut->base & 0x7fffffff;
 	} else {
+		/* an image or CLUT smaller than a page takes only the blocks it spans;
+		   mipmaps and images without pixels (render targets) keep whole pages */
+		int clutSize = clut != 0 ? clut->alloc_size_request : 0;
+		int imgSize = img->cache_size;
+		int span;
+
+		if (clut != 0 && (span = _tmGsSpan(clut->width, clut->height, clut->pixel_format & 0xffffff)) > 0)
+			clutSize = span;
+		if ((img->mip.word & TM_NO_IMAGE) == 0 && ((img->mip.word >> 24) & 7) == 0
+		    && (span = _tmGsSpan(img->width, img->height, img->pixel_format & 0xffffff)) > 0)
+			imgSize = span;
 		do {
 			succeeded = 0;
 			if (clut != 0) {
-				r = _tmGsAlloc((GsAllocCtx *)clut->manager, &clut->alloc_used,
-				    clut->alloc_size_request);
+				r = _tmGsAlloc((GsAllocCtx *)clut->manager, &clut->alloc_used, clutSize);
 				if (r > 0) {
 					allocB = r;
 					succeeded = 1;
 				}
 			}
-			r = _tmGsAlloc((GsAllocCtx *)img->manager, &img->alloc_used, img->cache_size);
+			r = _tmGsAlloc((GsAllocCtx *)img->manager, &img->alloc_used, imgSize);
 			if (r > 0) {
 				allocA = r;
 				succeeded = succeeded + 1;

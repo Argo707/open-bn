@@ -143,18 +143,23 @@ static const unsigned char s_tmBlockOrder[4][8] = {
 };
 
 /* Blocks spanned from its base by an image of PSMCT32 or PSMT8 that fits in
-   one GS page (the GS adds the block order to TBP0, which need not be page
-   aligned); 0 for any other image, which takes whole pages. */
+   one GS page, at the power-of-two size the GS samples (TW, TH; the GS adds
+   the block order to TBP0, which need not be page aligned); 0 for any other
+   image, which takes whole pages. */
 int _tmGsSpan(int width, int height, int fmt)
 {
-	int bw, bh, r, c, top;
+	int w = 1, h = 1, bw, bh, r, c, top;
 
-	if (fmt == 0 && width <= 64 && height <= 32) {
-		bw = (width + 7) >> 3;
-		bh = (height + 7) >> 3;
-	} else if (fmt == 19 && width <= 128 && height <= 64) {
-		bw = (width + 15) >> 4;
-		bh = (height + 15) >> 4;
+	while (w < width)
+		w <<= 1;
+	while (h < height)
+		h <<= 1;
+	if (fmt == 0 && w <= 64 && h <= 32) {
+		bw = (w + 7) >> 3;
+		bh = (h + 7) >> 3;
+	} else if (fmt == 19 && w <= 128 && h <= 64) {
+		bw = (w + 15) >> 4;
+		bh = (h + 15) >> 4;
 	} else {
 		return 0;
 	}
