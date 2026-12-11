@@ -207,15 +207,20 @@ int _tmGsAlloc(GsAllocCtx *ctx, int *pUsed, int size)
 		gen = ctx->front_gen;
 	} else {
 		int next;
+		int align = 32;
 
 		if (*pUsed == ctx->back_gen)
 			return -1;
-		/* whole pages stay page aligned below the blocks of small images */
-		next = (asize & 31) == 0 ? (ctx->back_next - asize) & ~31 : ctx->back_next - asize;
+		/* whole pages stay page aligned; a smaller image starts at a multiple of its power-of-two size,
+		   so its blocks never run into the next page */
+		if ((asize & 31) != 0)
+			for (align = 1; align < asize; align <<= 1)
+				;
+		next = (ctx->back_next - asize) & ~(align - 1);
 		if (next < ctx->front_next) {
 			ctx->back_gen++;
 			ctx->back_next = ctx->back_start;
-			next = ctx->back_next - asize;
+			next = (ctx->back_next - asize) & ~(align - 1);
 		}
 		ctx->back_next = next;
 		if (ctx->back_next < ctx->front_next) {
