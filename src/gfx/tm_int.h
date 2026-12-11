@@ -89,6 +89,7 @@ void *_tmGetImage(TmHandle h);
 int _tmGsBitBltWidth(int width, int fmt);
 int _tmGsWidth(int width, int fmt);
 int _tmGsSize(int width, int height, int fmt);
+int _tmGsSpan(int width, int height, int fmt);
 int _tmGsCheck(GsAllocCtx *ctx, int size);
 int _tmGsAlloc(GsAllocCtx *ctx, int *pUsed, int size);
 int _tmGsFlush(GsAllocCtx *ctx);

@@ -133,6 +133,39 @@ ret0:
 	return 0;
 }
 
+/* Order of the blocks inside a GS page, the same for PSMCT32 (8x8-pixel
+   blocks) and PSMT8 (16x16): 8 blocks across, 4 down. */
+static const unsigned char s_tmBlockOrder[4][8] = {
+	{ 0, 1, 4, 5, 16, 17, 20, 21 },
+	{ 2, 3, 6, 7, 18, 19, 22, 23 },
+	{ 8, 9, 12, 13, 24, 25, 28, 29 },
+	{ 10, 11, 14, 15, 26, 27, 30, 31 },
+};
+
+/* Blocks spanned from its base by an image of PSMCT32 or PSMT8 that fits in
+   one GS page (the GS adds the block order to TBP0, which need not be page
+   aligned); 0 for any other image, which takes whole pages. */
+int _tmGsSpan(int width, int height, int fmt)
+{
+	int bw, bh, r, c, top;
+
+	if (fmt == 0 && width <= 64 && height <= 32) {
+		bw = (width + 7) >> 3;
+		bh = (height + 7) >> 3;
+	} else if (fmt == 19 && width <= 128 && height <= 64) {
+		bw = (width + 15) >> 4;
+		bh = (height + 15) >> 4;
+	} else {
+		return 0;
+	}
+	top = 0;
+	for (r = 0; r < bh; r++)
+		for (c = 0; c < bw; c++)
+			if (s_tmBlockOrder[r][c] > top)
+				top = s_tmBlockOrder[r][c];
+	return top + 1;
+}
+
 int _tmGsCheck(GsAllocCtx *ctx, int size)
 {
 	int asize = (size + 31) & ~31;
@@ -144,12 +177,12 @@ int _tmGsCheck(GsAllocCtx *ctx, int size)
 
 /*
  * Returns -1 when *pUsed already holds the region's generation (the block is
- * still valid); otherwise allocates size bytes (rounded up to 32) and stores
- * the generation in *pUsed.
+ * still valid); otherwise allocates size blocks (less than a page as it is,
+ * else rounded up to whole pages of 32) and stores the generation in *pUsed.
  */
 int _tmGsAlloc(GsAllocCtx *ctx, int *pUsed, int size)
 {
-	int asize = (size + 31) & ~31;
+	int asize = size < 32 ? size : (size + 31) & ~31;
 	int ret;
 	int gen;
 
@@ -168,13 +201,18 @@ int _tmGsAlloc(GsAllocCtx *ctx, int *pUsed, int size)
 		}
 		gen = ctx->front_gen;
 	} else {
+		int next;
+
 		if (*pUsed == ctx->back_gen)
 			return -1;
-		if (ctx->back_next - asize < ctx->front_next) {
+		/* whole pages stay page aligned below the blocks of small images */
+		next = (asize & 31) == 0 ? (ctx->back_next - asize) & ~31 : ctx->back_next - asize;
+		if (next < ctx->front_next) {
 			ctx->back_gen++;
 			ctx->back_next = ctx->back_start;
+			next = ctx->back_next - asize;
 		}
-		ctx->back_next -= asize;
+		ctx->back_next = next;
 		if (ctx->back_next < ctx->front_next) {
 			ctx->front_next = ctx->front_start;
 			ctx->front_gen++;
