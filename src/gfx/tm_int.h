@@ -45,7 +45,7 @@ struct TmImage {
 	/* 0x34 */ int manager; /* manager handle, held with tmDuplicate */
 	/* 0x38 */ int base; /* GS local memory address, bit 31 = static */
 	/* 0x3C */ int base_width;
-	/* 0x40 */ int alloc_size_request; /* GS block size, for CLUT images */
+	/* 0x40 */ int alloc_size_request;
 	/* 0x44 */ int alloc_used; /* allocator generation of the GS block */
 	/* 0x48 */ int total_size;
 	/* 0x4C */ struct TmImage *clut;
@@ -54,11 +54,11 @@ struct TmImage {
 	/* 0x58 */ int tex0_b; /* TEX0, high word */
 	/* 0x5C */ float st_s;
 	/* 0x60 */ float st_t;
-	/* 0x64 */ int cache_size; /* GS block size, for textures */
+	/* 0x64 */ int cache_size;
 }; /* size = 0x68 */
 
 /*
- * Manager, also the GS local memory allocator: blocks of 129 bytes or more
+ * Manager, also the GS local memory allocator: blocks of 129 or more
  * come from a front region growing upward from front_start, smaller ones from
  * a back region growing downward from back_start. Every wrap-around bumps the
  * region's generation, which invalidates the textures cached in it.

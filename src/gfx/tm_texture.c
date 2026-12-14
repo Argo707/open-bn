@@ -226,27 +226,17 @@ int tmChainTexture(TmHandle h)
 		if (clut != 0)
 			allocB = clut->base & 0x7fffffff;
 	} else {
-		/* an image or CLUT smaller than a page takes only the blocks it spans;
-		   mipmaps and images without pixels (render targets) keep whole pages */
-		int clutSize = clut != 0 ? clut->alloc_size_request : 0;
-		int imgSize = img->cache_size;
-		int span;
-
-		if (clut != 0 && (span = _tmGsSpan(clut->width, clut->height, clut->pixel_format & 0xffffff)) > 0)
-			clutSize = span;
-		if ((img->mip.word & TM_NO_IMAGE) == 0 && ((img->mip.word >> 24) & 7) == 0
-		    && (span = _tmGsSpan(img->width, img->height, img->pixel_format & 0xffffff)) > 0)
-			imgSize = span;
 		do {
 			succeeded = 0;
 			if (clut != 0) {
-				r = _tmGsAlloc((GsAllocCtx *)clut->manager, &clut->alloc_used, clutSize);
+				r = _tmGsAlloc((GsAllocCtx *)clut->manager, &clut->alloc_used,
+				    clut->alloc_size_request);
 				if (r > 0) {
 					allocB = r;
 					succeeded = 1;
 				}
 			}
-			r = _tmGsAlloc((GsAllocCtx *)img->manager, &img->alloc_used, imgSize);
+			r = _tmGsAlloc((GsAllocCtx *)img->manager, &img->alloc_used, img->cache_size);
 			if (r > 0) {
 				allocA = r;
 				succeeded = succeeded + 1;
@@ -289,6 +279,7 @@ TmHandle tmCreateTexture(TmHandle mgr, int width, int height, unsigned int flags
 	int fmt;
 	int fmt2;
 	int cache;
+	int span;
 	int bytes;
 	int uv;
 	int tw, th;
@@ -332,6 +323,10 @@ TmHandle tmCreateTexture(TmHandle mgr, int width, int height, unsigned int flags
 	img->st_t = (float)height / (float)(1 << th);
 	tex0w = (int *)&tex0;
 	img->tex0_b = tex0w[1];
+	/* a one-level image smaller than a page takes only the blocks it spans (after the room check
+	   above, made with whole pages); mipmaps and images without pixels (render targets) keep whole pages */
+	if ((flags & TM_NO_IMAGE) == 0 && ((flags >> 24) & 7) == 0 && (span = _tmGsSpan(width, height, fmt)) > 0)
+		cache = span;
 	img->cache_size = cache;
 	return (TmHandle)img;
 }
