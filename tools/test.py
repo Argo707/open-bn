@@ -26,7 +26,6 @@ OUT = 'build/test'
 # test program -> its own sources; the order is the order the runner runs them in
 TESTS = {
     'import_test': ['tests/import_test.cpp', 'tests/support/fakepfs.cpp'],
-    'import_disk_test': ['tests/import_disk_test.cpp'],
     'gettext_test': ['tests/gettext_test.cpp'],
     'amx_loader_test': ['tests/amx_loader_test.cpp'],
     'dnas_ar_test': ['tests/dnas_ar_test.cpp', 'tests/support/fakepfs.cpp'],

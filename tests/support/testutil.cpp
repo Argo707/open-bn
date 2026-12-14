@@ -126,21 +126,6 @@ string readFile(const char *path)
 	return out;
 }
 
-int copyFile(const char *from, const char *to)
-{
-	string data = readFile(from);
-	FILE *f;
-	int ok;
-
-	if (data.length() == 0)
-		return 0;
-	f = fopen(to, "wb");
-	if (f == 0)
-		return 0;
-	ok = fwrite(data.data(), 1, data.length(), f) == data.length();
-	return fclose(f) == 0 && ok;
-}
-
 void removeDb(const char *path)
 {
 	string journal = string(path) + "-journal";

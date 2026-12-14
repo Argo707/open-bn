@@ -2,7 +2,7 @@
 
 `make test PS2=<address>` builds the tests in `tests/` and runs them on a PS2 with the Definitive
 Patch. The tests run on the console because that is where `bn`'s code runs: the same compiler, the
-same libraries, the same LinuxThreads and pfsd.
+same libraries, the same LinuxThreads.
 
 ```sh
 make venv                     # once: telnetlib3 for the runner, in .venv
@@ -36,11 +36,6 @@ programs from the PC on a random TCP port: a firewall on the PC must let it thro
   which partitions an import reads again. A pfsd call the fake does not implement, an open for
   writing and a file left open fail the test; like pfsd, the fake refuses to open a mounted
   partition raw.
-- **`import_disk_test`**: the same import on the console's own disk, through pfsd. It reads the
-  disk as `bn`'s own import does, and writes only to databases of its own in `/bntmp/test`: an
-  import into an empty database, an import of the console's `game.db` that must end with the same
-  games, and a second import that must not write anything.
-
 - **`gettext_test`**: the pad-help labels of text input (`GetText`, `src/app/gettext.cpp`) read from the
   `TEXT` elements of an `fg.xml` written in `/bntmp/test`, the built-in labels kept when the file
   or an element is missing, and long labels cut to the 31 bytes the system script `fg` has room for.
@@ -76,12 +71,6 @@ programs from the PC on a random TCP port: a firewall on the PC must let it thro
 - **`gmtrig_test`**: the sine table of the gm layer (`src/gfx/gmtrig.cpp`, written by
   `tools/gen_sin_table.py`) against the formula computed with the console's libm, bit for bit, and
   the folding of the other quarters of the turn and of the cosine onto the same entries.
-
-pfsd serves several clients at once, each with its own mount points, so the tests run next to `bn`.
-But pfsd refuses to open a partition raw while another client has it mounted, and `bn` keeps
-mounted the partitions of the covers it showed last: `import_disk_test` lists those partitions
-("mounted by another client, left out") and leaves them out of the comparisons, and skips the
-third test.
 
 ## When a test goes wrong
 

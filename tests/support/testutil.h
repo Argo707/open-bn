@@ -37,8 +37,6 @@ int dbInsertGame(const char *uri, const char *title, int contentAttr);
 
 /* The bytes of a file, empty if it cannot be read. */
 string readFile(const char *path);
-/* Copies a file; returns 1 on success. */
-int copyFile(const char *from, const char *to);
 /* Removes the database and its journal. */
 void removeDb(const char *path);
 /* Milliseconds since an arbitrary start. */
