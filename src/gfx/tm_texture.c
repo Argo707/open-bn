@@ -279,6 +279,7 @@ TmHandle tmCreateTexture(TmHandle mgr, int width, int height, unsigned int flags
 	int fmt;
 	int fmt2;
 	int cache;
+	int span;
 	int bytes;
 	int uv;
 	int tw, th;
@@ -322,6 +323,10 @@ TmHandle tmCreateTexture(TmHandle mgr, int width, int height, unsigned int flags
 	img->st_t = (float)height / (float)(1 << th);
 	tex0w = (int *)&tex0;
 	img->tex0_b = tex0w[1];
+	/* a one-level image smaller than a page takes only the blocks it spans (after the room check
+	   above, made with whole pages); mipmaps and images without pixels (render targets) keep whole pages */
+	if ((flags & TM_NO_IMAGE) == 0 && ((flags >> 24) & 7) == 0 && (span = _tmGsSpan(width, height, fmt)) > 0)
+		cache = span;
 	img->cache_size = cache;
 	return (TmHandle)img;
 }

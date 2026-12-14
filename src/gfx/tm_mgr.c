@@ -133,6 +133,41 @@ ret0:
 	return 0;
 }
 
+/* Order of the blocks inside a GS page, the same for PSMCT32 (8x8-pixel
+   blocks) and PSMT8 (16x16): 8 blocks across, 4 down. */
+static const unsigned char s_tmBlockOrder[4][8] = {
+	{ 0, 1, 4, 5, 16, 17, 20, 21 },
+	{ 2, 3, 6, 7, 18, 19, 22, 23 },
+	{ 8, 9, 12, 13, 24, 25, 28, 29 },
+	{ 10, 11, 14, 15, 26, 27, 30, 31 },
+};
+
+/* Blocks spanned from its base by an image of PSMCT32 or PSMT8 that fits in
+   one GS page, at the power-of-two size the GS samples (TW, TH; the GS adds
+   the block order to TBP0, which need not be page aligned): the order grows
+   along rows and columns, so it is the last block covered plus one. 0 for
+   any other image, which takes whole pages. */
+int _tmGsSpan(int width, int height, int fmt)
+{
+	int s, w = 1, h = 1;
+
+	if (fmt == 0)
+		s = 3; /* PSMCT32: 8x8-pixel blocks */
+	else if (fmt == 19)
+		s = 4; /* PSMT8: 16x16 */
+	else
+		return 0;
+	while (w < width)
+		w <<= 1;
+	while (h < height)
+		h <<= 1;
+	w = (w - 1) >> s;
+	h = (h - 1) >> s;
+	if (w >= 8 || h >= 4)
+		return 0;
+	return s_tmBlockOrder[h][w] + 1;
+}
+
 int _tmGsCheck(GsAllocCtx *ctx, int size)
 {
 	int asize = (size + 31) & ~31;
@@ -144,12 +179,12 @@ int _tmGsCheck(GsAllocCtx *ctx, int size)
 
 /*
  * Returns -1 when *pUsed already holds the region's generation (the block is
- * still valid); otherwise allocates size bytes (rounded up to 32) and stores
- * the generation in *pUsed.
+ * still valid); otherwise allocates size blocks (less than a page as it is,
+ * else rounded up to whole pages of 32) and stores the generation in *pUsed.
  */
 int _tmGsAlloc(GsAllocCtx *ctx, int *pUsed, int size)
 {
-	int asize = (size + 31) & ~31;
+	int asize = size < 32 ? size : (size + 31) & ~31;
 	int ret;
 	int gen;
 
@@ -168,13 +203,21 @@ int _tmGsAlloc(GsAllocCtx *ctx, int *pUsed, int size)
 		}
 		gen = ctx->front_gen;
 	} else {
+		int next;
+		int align;
+
 		if (*pUsed == ctx->back_gen)
 			return -1;
-		if (ctx->back_next - asize < ctx->front_next) {
+		/* whole pages stay page aligned; a smaller image is aligned to its power-of-two size,
+		   so its blocks never run into the next page */
+		for (align = 1; align < asize && align < 32; align <<= 1)
+			;
+		next = (ctx->back_next - asize) & ~(align - 1);
+		if (next < ctx->front_next) {
 			ctx->back_gen++;
-			ctx->back_next = ctx->back_start;
+			next = (ctx->back_start - asize) & ~(align - 1);
 		}
-		ctx->back_next -= asize;
+		ctx->back_next = next;
 		if (ctx->back_next < ctx->front_next) {
 			ctx->front_next = ctx->front_start;
 			ctx->front_gen++;
@@ -233,6 +276,7 @@ static int _tmClutEntries(int fmt)
 TmHandle tmCreateClut(TmHandle mgr, int fmt, int flags)
 {
 	int fmtCode;
+	int span;
 	struct TmImage *result;
 
 	if (mgr <= 0)
@@ -247,6 +291,9 @@ TmHandle tmCreateClut(TmHandle mgr, int fmt, int flags)
 
 		if (result == 0)
 			return -3;
+		/* a CLUT smaller than a page takes only the blocks it spans */
+		if ((span = _tmGsSpan(result->width, result->height, flags & 0xffffff)) > 0)
+			result->alloc_size_request = span;
 		result->obj.sync_free_cb = _tmClutSyncFreeCb;
 	} else {
 		return -1;
