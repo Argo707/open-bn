@@ -71,6 +71,8 @@ programs from the PC on a random TCP port: a firewall on the PC must let it thro
 - **`gmtrig_test`**: the sine table of the gm layer (`src/gfx/gmtrig.cpp`, written by
   `tools/gen_sin_table.py`) against the formula computed with the console's libm, bit for bit, and
   the folding of the other quarters of the turn and of the cosine onto the same entries.
+- **`tm_alloc_test`**: the GS allocator of the textures (`src/gfx/tm_mgr.c`): small images and CLUTs
+  take only the blocks they span, and live blocks never overlap.
 
 ## When a test goes wrong
 
