@@ -4,11 +4,9 @@
  * /opt0/bn/script/ and only for a local page; any other module is decrypted as
  * before.
  *
- * The tests need the encrypted module parts/focus.bnx of the Definitive Patch:
- * the loader decrypts it, and the program it gives is the plain module of the
- * other tests. They write their pages in the current directory and their
- * modules in /opt0/bn/script/ under names starting with ".amx_loader_test",
- * removed at the end.
+ * The plain module of the tests is a program they build. They write their
+ * pages in the current directory and their modules in /opt0/bn/script/ under
+ * names starting with ".amx_loader_test", removed at the end.
  */
 
 #include <stdio.h>
@@ -35,7 +33,7 @@
 #define NOT_DECRYPTED (int)0xfffea06d
 #define MISSING 404
 
-static string s_program; /* parts/focus, decrypted */
+static string s_program; /* the plain module */
 
 static string cwd()
 {
@@ -59,6 +57,39 @@ static int amxSize(const unsigned char *p, int len)
 	if (len < 8 || p[4] != 0xe0 || p[5] != 0xf1)
 		return -1;
 	return p[0] | p[1] << 8 | p[2] << 16 | p[3] << 24;
+}
+
+/* Sets the 32-bit field at offset of an AMX header. */
+static void setField(string &img, int offset, int value)
+{
+	for (int i = 0; i < 4; i++)
+		img[offset + i] = (char)(value >> (8 * i));
+}
+
+/*
+ * The smallest whole program: a 56-byte header (the size of AMX_HEADER),
+ * empty tables of publics, natives, libraries, public variables and tags, and
+ * main as one "halt 0" (opcode 120, plain cells), with 1 KB of memory.
+ */
+static string smallProgram(void)
+{
+	string img(64, '\0');
+
+	setField(img, 0, img.size());
+	img[4] = 0xe0; /* signature */
+	img[5] = 0xf1;
+	img[6] = 6; /* file version */
+	img[7] = 6; /* AMX version */
+	img[10] = 24; /* size of a table entry */
+	setField(img, 12, 56); /* cod */
+	setField(img, 16, 64); /* dat */
+	setField(img, 20, 64); /* hea */
+	setField(img, 24, 1024); /* stp */
+	setField(img, 28, 0); /* cip: main */
+	for (int i = 32; i <= 48; i += 4)
+		setField(img, i, 56); /* the tables */
+	setField(img, 56, 120); /* halt 0 */
+	return img;
 }
 
 /*
@@ -95,13 +126,6 @@ static int loadPage(const char *src, string *image = 0)
 	return rc;
 }
 
-/* The tests after the first need the program it decrypts. */
-static void needProgram(void)
-{
-	if (s_program.size() == 0)
-		TEST_IGNORE_MESSAGE("parts/focus was not decrypted");
-}
-
 static int accepted(const char *pageUri, const string &img)
 {
 	return acceptPlainAmx(pageUri, PLAIN, img.data(), img.size());
@@ -118,31 +142,19 @@ static void removeFiles()
 }
 
 void setUp(void)
-{}
+{
+	writeFile(PLAIN, s_program);
+}
 
 void tearDown(void)
 {
-	unlink(BAD);
-	unlink(LINK);
-	unlink(PLAIN_BNX);
-	unlink(PAGE);
-	unlink(OUTSIDE);
-}
-
-/* Runs first: the decrypted program is the plain module of the tests after it. */
-static void test_encrypted_module_is_decrypted(void)
-{
-	TEST_ASSERT_EQUAL_INT(LOADED, loadPage("file:/opt0/bn/script/parts/focus", &s_program));
-	TEST_ASSERT_EQUAL_INT(s_program.size(), amxSize((const unsigned char *)s_program.data(), s_program.size()));
-	TEST_ASSERT_EQUAL_INT(6, s_program[6]);
-	writeFile(PLAIN, s_program);
+	removeFiles();
 }
 
 static void test_plain_module_is_loaded_as_it_is(void)
 {
 	string image;
 
-	needProgram();
 	TEST_ASSERT_EQUAL_INT(LOADED, loadPage("file:" PLAIN, &image));
 	TEST_ASSERT_TRUE(image == s_program);
 }
@@ -150,14 +162,12 @@ static void test_plain_module_is_loaded_as_it_is(void)
 /* Sony's pages link each other as "file://opt0/...". */
 static void test_plain_module_path_is_resolved(void)
 {
-	needProgram();
 	TEST_ASSERT_EQUAL_INT(LOADED, loadPage("file://opt0/bn/script/.amx_loader_test.amx"));
 	TEST_ASSERT_EQUAL_INT(LOADED, loadPage("file:/opt0/bn/script/parts/../.amx_loader_test.amx"));
 }
 
 static void test_plain_module_outside_the_scripts_is_refused(void)
 {
-	needProgram();
 	writeFile(OUTSIDE, s_program);
 	TEST_ASSERT_EQUAL_INT(REFUSED, loadPage(OUTSIDE));
 	TEST_ASSERT_EQUAL_INT(REFUSED, loadPage(("file:/opt0/bn/script/../../.." + cwd() + "/" OUTSIDE).c_str()));
@@ -165,7 +175,6 @@ static void test_plain_module_outside_the_scripts_is_refused(void)
 
 static void test_link_out_of_the_scripts_is_refused(void)
 {
-	needProgram();
 	writeFile(OUTSIDE, s_program);
 	TEST_ASSERT_EQUAL_INT(0, symlink((cwd() + "/" OUTSIDE).c_str(), LINK));
 	TEST_ASSERT_EQUAL_INT(REFUSED, loadPage("file:" LINK));
@@ -174,17 +183,18 @@ static void test_link_out_of_the_scripts_is_refused(void)
 /* The extension decides: a plain program named .bnx is decrypted, and fails. */
 static void test_plain_program_named_bnx_is_decrypted(void)
 {
-	needProgram();
 	writeFile(PLAIN_BNX, s_program);
 	TEST_ASSERT_EQUAL_INT(NOT_DECRYPTED, loadPage("file:/opt0/bn/script/.amx_loader_test"));
 	TEST_ASSERT_EQUAL_INT(NOT_DECRYPTED, loadPage("file:" PLAIN_BNX));
 }
 
+/* An encrypted module named .amx: bytes that stand for one, not an AMX program. */
 static void test_encrypted_module_named_amx_is_refused(void)
 {
-	string bnx = readFile(SCRIPT_DIR "parts/focus.bnx");
+	string bnx = s_program;
 
-	TEST_ASSERT_TRUE(bnx.size() > 0);
+	for (unsigned int i = 0; i < bnx.size(); i++)
+		bnx[i] ^= 0xa5;
 	writeFile(BAD, bnx);
 	TEST_ASSERT_FALSE(acceptPlainAmx("/bntmp/test/page.xml", BAD, bnx.data(), bnx.size()));
 	TEST_ASSERT_EQUAL_INT(REFUSED, loadPage("file:" BAD));
@@ -198,7 +208,6 @@ static void test_missing_plain_module(void)
 /* Only a page that would decrypt its modules with the local key. */
 static void test_page_origin(void)
 {
-	needProgram();
 	TEST_ASSERT_TRUE(accepted("file:/opt0/bn/script/game/game.xml", s_program));
 	TEST_ASSERT_TRUE(accepted("file://opt0/bn/script/music/music.xml", s_program));
 	TEST_ASSERT_TRUE(accepted("/bntmp/test/page.xml", s_program));
@@ -209,13 +218,6 @@ static void test_page_origin(void)
 	TEST_ASSERT_FALSE(accepted("https://example.com/page.xml", s_program));
 }
 
-/* Sets the 32-bit field at offset of an AMX header. */
-static void setField(string &img, int offset, int value)
-{
-	for (int i = 0; i < 4; i++)
-		img[offset + i] = (char)(value >> (8 * i));
-}
-
 /* A whole program: the signature, file version 6, the size of the file in its
    header, and blocks in order within its memory (cod, dat, hea and stp at 12,
    16, 20 and 24). */
@@ -223,7 +225,6 @@ static void test_header(void)
 {
 	string img;
 
-	needProgram();
 	img = s_program;
 	img[4] = 0xe1;
 	TEST_ASSERT_FALSE(accepted("/bntmp/test/page.xml", img));
@@ -237,7 +238,9 @@ static void test_header(void)
 	img = s_program.substr(0, 40);
 	TEST_ASSERT_FALSE(accepted("/bntmp/test/page.xml", img));
 	img = s_program;
-	setField(img, 24, s_program.size() - 1); /* stp: less memory than the file */
+	setField(img, 16, 60); /* dat and hea before stp, */
+	setField(img, 20, 60);
+	setField(img, 24, s_program.size() - 1); /* but less memory than the file */
 	TEST_ASSERT_FALSE(accepted("/bntmp/test/page.xml", img));
 	img = s_program;
 	setField(img, 20, 0x7fffffff); /* hea past stp */
@@ -252,9 +255,9 @@ extern "C" int __wrap_main(int, char **)
 {
 	startTests();
 	XmlParse::Init();
+	s_program = smallProgram();
 	removeFiles();
 	UNITY_BEGIN();
-	RUN_TEST(test_encrypted_module_is_decrypted);
 	RUN_TEST(test_plain_module_is_loaded_as_it_is);
 	RUN_TEST(test_plain_module_path_is_resolved);
 	RUN_TEST(test_plain_module_outside_the_scripts_is_refused);

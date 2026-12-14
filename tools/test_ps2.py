@@ -13,7 +13,7 @@ Usage: .venv/bin/python tools/test_ps2.py HOST [--keep]
 
 A program passes when it exits 0 and prints Unity's summary with OK. Exit 0 if all pass.
 The commands sent are kept short: the shell of the console drops long typed lines.
-Run it with bn idle on a menu: the tests share pfsd, the CPU and the memory with it. So that a test
+Run it with bn idle on a menu: the tests share the CPU and the memory with it. So that a test
 that goes wrong cannot take the console down, each program limits its own memory and time
 (TEST_MEMORY_KB and TEST_SECONDS in tests/support/testutil.h); if it still has not ended a minute
 past its time the runner interrupts it.
