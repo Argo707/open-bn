@@ -45,14 +45,13 @@ programs from the PC on a random TCP port: a firewall on the PC must let it thro
   `TEXT` elements of an `fg.xml` written in `/bntmp/test`, the built-in labels kept when the file
   or an element is missing, and long labels cut to the 31 bytes the system script `fg` has room for.
 - **`amx_loader_test`**: the modules of the pages (`thXmlLoader`, `src/script/thxmlloader.cpp`),
-  loaded as `bn` loads a page, from pages written in `/bntmp/test`. The encrypted `parts/focus.bnx`
-  of the Definitive Patch is decrypted, and its program is the plain module of the other tests,
-  written in `/opt0/bn/script/` under names starting with `.amx_loader_test` (removed at the end,
-  and by the runner whatever happened). A module named `.amx` is loaded as it is, also through
-  `file://opt0/...` and `/../`; it is refused outside `/opt0/bn/script/` (also through a symbolic
-  link), when it is not a whole AMX program (signature, version, size, the blocks within its
-  memory) and for a page from a CD-ROM or the network; a plain program named `.bnx` is decrypted,
-  and fails.
+  loaded as `bn` loads a page, from pages written in `/bntmp/test`. The plain module is a small
+  program the test builds, written in `/opt0/bn/script/` under names starting with
+  `.amx_loader_test` (removed at the end, and by the runner whatever happened). A module named
+  `.amx` is loaded as it is, also through `file://opt0/...` and `/../`; it is refused outside
+  `/opt0/bn/script/` (also through a symbolic link), when it is not a whole AMX program
+  (signature, version, size, the blocks within its memory) and for a page from a CD-ROM or the
+  network; a plain program named `.bnx` is decrypted, and fails.
 - **`dnas_ar_test`**: the archive of a download package (`src/dnas/dnas_ar.c`) read from a file on
   the disk in memory: members stored in plaintext (headers, bodies, skips, zero padding at the end,
   truncated, personalized or overlong members), and the streams handed to the DNAS2 reader instead:
