@@ -52,19 +52,19 @@ int TRYInstManager::PreInstCheck()
 	int fd = m_fs->Open(path, 1, 0600);
 	m_fd = fd;
 	if (fd < 0)
-		return -27702;
+		return TRYINST_ERR_CONTENT_OPEN;
 	int r = m_fs->Read(fd, &m_contHeader, 4264);
 	char *ver = m_contHeader.version;
 	if (r != 4264) {
 		m_fs->Close(m_fd);
-		return -27703;
+		return TRYINST_ERR_CONTENT_READ;
 	}
 	int state;
 	if (strncmp("1.00", ver, 4) == 0) {
 		state = TRYINST_CONTENT_V100;
 	} else {
 		if (strncmp("1.01", ver, 4) != 0)
-			return -27712;
+			return TRYINST_ERR_CONTENT_VERSION;
 		state = TRYINST_CONTENT_V101;
 	}
 	m_state = state;

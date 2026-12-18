@@ -6,50 +6,48 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <errno.h>
 #include "tryinstmanager.h"
 #include "tryinsthistory.h"
 #include "trycreatefs.h"
+#include "trypfsproxy.h"
 #include "lib/scepfsd.h"
+#include "dnas/dnas2cdl.h"
 
 extern "C" {
 
 static TRYInstManager *g_manager = 0;
 static int g_managerFlag = 0;
-static int g_verFlag = 0;
+static int g_plusPkg = 0;
 
-/* Compares the string at offset 8 of pkg with "1.00". */
-int sceTRYLibVersionCheck(void *pkg)
+/* Checks that tag, a download tag (DNAS2DLTag), is of version "1.00". */
+int sceTRYLibVersionCheck(void *tag)
 {
-	char *ver = *(char **)((char *)pkg + 8);
-
-	return strcmp(ver, "1.00") == 0 ? 0 : -27713;
+	return strcmp(((DNAS2DLTag *)tag)->ver, "1.00") == 0 ? 0 : TRYINST_ERR_TAG_VERSION;
 }
 
-/* Mounts partition devPath of "hdd0" on a TRYAbstFS (mode 1), calls
-   try_parseTitleSubID (fills two local TRYInstPkg), then by mode (1/2/other)
-   picks ".BINPKG.VER" or ".DATAPKG.VER" and the corresponding package (both 0 for
-   "other") and calls try_checkInstHistory. Sets g_verFlag if either package has isPlus set.
-   Errors: mount == -27402 -> return 0 at once; any other mount failure ->
-   -27710; parseTitleSubID/checkInstHistory < 0 -> UMount, then that code. */
-int sceTRYInstVerCheck(const char *devPath, char *titleSubId, int mode)
+/* Checks the version of package pkgType (TRYINST_PKG_*) of titleSubId against the history in the partition devPath of
+   "hdd0": returns a TRYINST_VER_* result, TRYINST_VER_INSTALL if the partition does not exist, or a negative error.
+   Sets g_plusPkg if either package of titleSubId is a "plus" one. */
+int sceTRYInstVerCheck(const char *devPath, char *titleSubId, int pkgType)
 {
 	TRYAbstFS *fs;
 	int ret;
 	TRYInstPkg binPkg, dataPkg;
-	char *modeStr = 0;
-	TRYInstPkg *pkgArg = 0;
+	char *historyFile = 0;
+	TRYInstPkg *pkg = 0;
 
 	fs = TRYCreateFS(1);
 
 	ret = fs->Mount(0, 0, 0, "hdd0", devPath);
 
-	if (ret == -27402) {
+	if (ret == TRYPFS_ERR_BASE - ENOENT) {  /* the partition does not exist */
 		delete fs;
-		return 0;
+		return TRYINST_VER_INSTALL;
 	}
 
 	if (ret < 0) {
-		ret = -27710;
+		ret = TRYINST_ERR_PARTITION_MOUNT;
 		goto closeNoUmount;
 	}
 
@@ -57,18 +55,18 @@ int sceTRYInstVerCheck(const char *devPath, char *titleSubId, int mode)
 	if (ret < 0)
 		goto closeWithUmount;
 
-	switch (mode) {
-	case 1:
-		modeStr = ".BINPKG.VER";
-		pkgArg = &binPkg;
+	switch (pkgType) {
+	case TRYINST_PKG_BIN:
+		historyFile = ".BINPKG.VER";
+		pkg = &binPkg;
 		break;
-	case 2:
-		modeStr = ".DATAPKG.VER";
-		pkgArg = &dataPkg;
+	case TRYINST_PKG_DATA:
+		historyFile = ".DATAPKG.VER";
+		pkg = &dataPkg;
 		break;
 	}
 
-	ret = try_checkInstHistory(fs, modeStr, pkgArg);
+	ret = try_checkInstHistory(fs, historyFile, pkg);
 	if (ret < 0)
 		goto closeWithUmount;
 
@@ -76,7 +74,7 @@ int sceTRYInstVerCheck(const char *devPath, char *titleSubId, int mode)
 	delete fs;
 
 	if (binPkg.isPlus == 1 || dataPkg.isPlus == 1)
-		g_verFlag = 1;
+		g_plusPkg = 1;
 	return ret;
 
 closeWithUmount:
@@ -95,7 +93,7 @@ int sceTRYInstPreCheck()
 	if (g_manager == 0)
 		g_manager = new TRYInstManager;
 	if (g_manager->MountContentsPat() < 0)
-		return -27701;
+		return TRYINST_ERR_CONTENTS_MOUNT;
 	g_manager->SetInstPkgFS_HDD();
 	r = g_manager->PreInstCheck();
 	if (r < 0)
@@ -103,116 +101,111 @@ int sceTRYInstPreCheck()
 	return 0;
 }
 
-/* Checks that hdd0 has room for the installation: mounts the work partition
-   __contents on pfs10, measures block size and free blocks with two devctl
-   calls (0x5001 = block size, 0x5002 = free blocks) and compares them with the
-   requested size plus a fixed 128 MB margin. Then tries to mount the content
-   partition on pfs11: if it does not exist (mount == -2) counts the free
-   partitions, otherwise measures its space. 128 = sectors per partition.
-   Error codes -27701 to -27711. */
-int sceTRYInstSizeCheck(const char *totalSize, const char *name, const char *dataSize, const char *otherSize)
+/* Sizes in sceTRYInstSizeCheck. */
+#define CONTENTS_RESERVE (128 * 1024 * 1024) /* bytes kept free on __contents besides the download */
+#define MIN_PART_MB (APA_MIN_PART_SECTORS / APA_SECTORS_PER_MB) /* the smallest partition, in MB */
+#define INST_UNIT (128 * 1024) /* bytes: the installation and the new partition are compared in these */
+
+/* Number of zones of zoneSize bytes that size bytes take. */
+static unsigned int zones_for(unsigned int size, unsigned int zoneSize)
+{
+	return (size + zoneSize - 1) / zoneSize;
+}
+
+/* Checks that the disk has room to download and install a title: dlSize is the size of the download in bytes,
+   patName the partition of the title, patSizeMB the size of that partition in MB, instSize the size of the installation
+   in bytes (decimal strings). The download goes to __contents, which must keep 128 MB free besides it. If the
+   partition does not exist yet, the 128 MB partitions that fit after the last partition and those in the free
+   partitions, together, must cover its size, and its size must hold the installation. If it exists, its free space
+   must hold the installation; this is not checked when sceTRYInstVerCheck found a "plus" package (g_plusPkg).
+   Returns 0 or a TRYINST_ERR_* error. */
+int sceTRYInstSizeCheck(const char *dlSize, const char *patName, const char *patSizeMB, const char *instSize)
 {
 	char path[128];
-	int mounted10;
-	int mounted11;
+	int contentsMounted = 0;
+	int patMounted = 0;
 	int r;
-	int blockSize;
-	int freeBlocks;
-	int parts;
-	unsigned int total;
+	int zoneSize;
+	int freeZones;
 
-	mounted11 = 0;
-	mounted10 = 0;
 	sprintf(path, "%s:%s", "hdd0", "__contents");
-	if (scepfsMount("pfs10:", path, 1, 0, 0) < 0) {
-		r = -27701;
+	if (scepfsMount("pfs10:", path, SCE_MT_RDONLY, 0, 0) < 0) {
+		r = TRYINST_ERR_CONTENTS_MOUNT;
 		goto out;
 	}
-	mounted10 = 1;
+	contentsMounted = 1;
+	/* a download left over by an interrupted download or installation: its space is free again */
 	scepfsRemove("pfs10:/dlcontents/dnas_no_key/content.dat");
 
-	blockSize = scepfsDevctl("pfs10:", 20481, 0, 0, 0, 0);
-	freeBlocks = scepfsDevctl("pfs10:", 20482, 0, 0, 0, 0);
-	if (blockSize < 0 || freeBlocks < 0) {
-		r = -27704;
+	zoneSize = scepfsDevctl("pfs10:", PDIOC_ZONESZ, 0, 0, 0, 0);
+	freeZones = scepfsDevctl("pfs10:", PDIOC_ZONEFREE, 0, 0, 0, 0);
+	if (zoneSize < 0 || freeZones < 0) {
+		r = TRYINST_ERR_CONTENTS_SPACE;
 		goto out;
 	}
-	total = atoi(totalSize) - 1;
-	if ((unsigned int)freeBlocks < (total + blockSize) / blockSize + (0x7ffffff + blockSize) / blockSize) {
-		r = -27705;
+	if ((unsigned int)freeZones < zones_for(atoi(dlSize), zoneSize) + zones_for(CONTENTS_RESERVE, zoneSize)) {
+		r = TRYINST_ERR_NO_ROOM_DOWNLOAD;
 		goto out;
 	}
 
-	sprintf(path, "%s:%s", "hdd0", name);
-	r = scepfsMount("pfs11:", path, 1, 0, 0);
-	switch (-r) {
-	case 0:
-		r = 0;
-		mounted11 = 1;
-		break;
-	case 2:
-		r = 1;
-		break;
-	case 1:  /* redundant as written */
-	case 13:  /* redundant as written */
-	case 24:  /* redundant as written */
-	default:
-		break;
-	}
-	if (r < 0) {
-		r = -27710;
+	sprintf(path, "%s:%s", "hdd0", patName);
+	r = scepfsMount("pfs11:", path, SCE_MT_RDONLY, 0, 0);
+	if (r == 0)
+		patMounted = 1;
+	else if (r < 0 && r != -ENOENT) {
+		r = TRYINST_ERR_PARTITION_MOUNT;
 		goto out;
 	}
-	if (r == 1) {
-		int needParts = atoi(dataSize) / 128;
-		int have;
-		int want;
+	/* NOTE: bug: a mount that returns 1 is taken as a partition that does not exist */
+	if (r == -ENOENT || r == 1) {
+		/* the partition does not exist yet */
+		int unused;
+		int empty;
+		int partUnits;
+		int instUnits;
 
-		r = try_GetUnusedPartitionCount("hdd0:");
-		parts = r;
-		if (r < 0) {
-			r = -27706;
+		unused = try_GetUnusedPartitionCount("hdd0:");
+		if (unused < 0) {
+			r = TRYINST_ERR_COUNT_UNUSED;
 			goto out;
 		}
-		r = try_GetEmptyPartitionCount("hdd0:");
-		parts += r;
-		if (r < 0) {
-			r = -27707;
+		empty = try_GetEmptyPartitionCount("hdd0:");
+		if (empty < 0) {
+			r = TRYINST_ERR_COUNT_EMPTY;
 			goto out;
 		}
-		if (parts < needParts) {
-			r = -27708;
+		if (unused + empty < atoi(patSizeMB) / MIN_PART_MB) {
+			r = TRYINST_ERR_NO_ROOM_PARTITION;
 			goto out;
 		}
-		want = (unsigned int)atoi(otherSize) >> 17;
-		have = ((unsigned int)atoi(dataSize) >> 7) << 10;
-		if (have < want) {
-			r = -27709;
+		/* the installation must fit in the whole 128 MB partitions of the new one */
+		partUnits = (unsigned int)atoi(patSizeMB) / MIN_PART_MB * (MIN_PART_MB * 1024 * 1024 / INST_UNIT);
+		instUnits = (unsigned int)atoi(instSize) / INST_UNIT;
+		if (partUnits < instUnits) {
+			r = TRYINST_ERR_NO_ROOM_INSTALL;
 			goto out;
 		}
-	} else if (g_verFlag == 0) {
-		blockSize = scepfsDevctl("pfs11:", 20481, 0, 0, 0, 0);
-		freeBlocks = scepfsDevctl("pfs11:", 20482, 0, 0, 0, 0);
-		if (blockSize < 0 || freeBlocks < 0) {
-			r = -27711;
+	} else if (g_plusPkg == 0) {
+		/* the partition exists: its free space */
+		zoneSize = scepfsDevctl("pfs11:", PDIOC_ZONESZ, 0, 0, 0, 0);
+		freeZones = scepfsDevctl("pfs11:", PDIOC_ZONEFREE, 0, 0, 0, 0);
+		if (zoneSize < 0 || freeZones < 0) {
+			r = TRYINST_ERR_PARTITION_SPACE;
 			goto out;
 		}
-		if ((unsigned int)freeBlocks < (unsigned int)atoi(otherSize) / blockSize) {
-			r = -27709;
+		/* NOTE: bug: rounded down, so an installation up to one zone larger than the free space passes */
+		if ((unsigned int)freeZones < (unsigned int)atoi(instSize) / zoneSize) {
+			r = TRYINST_ERR_NO_ROOM_INSTALL;
 			goto out;
 		}
 	}
-	g_verFlag = 0;
-	scepfsUmount("pfs10:");
-	if (mounted11)
-		scepfsUmount("pfs11:");
-	return 0;
+	r = 0;
 
 out:
-	g_verFlag = 0;
-	if (mounted10)
+	g_plusPkg = 0;
+	if (contentsMounted)
 		scepfsUmount("pfs10:");
-	if (mounted11)
+	if (patMounted)
 		scepfsUmount("pfs11:");
 	return r;
 }

@@ -52,7 +52,7 @@ int TRYPFSProxy::Mount(const char *dev, char *pass, char *opt, const char *block
 		sprintf(buf, "%s:%s,,%s,", blockdev, part, opt);
 	int r = scepfsMount(mountPoint, buf, 0, 0, 0);
 	if (r < 0)
-		return r - 27400;
+		return TRYPFS_ERR_BASE + r;
 	MountFlag[id - 10] = 1;
 	return 0;
 }
