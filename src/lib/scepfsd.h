@@ -42,6 +42,23 @@ typedef struct {
 	/* 0x30 */ char pad_30[0x1D0];
 } PS2Icon3DHeader; /* size = 0x200 */
 
+/* Flag of scepfsMount. */
+#define SCE_MT_RDONLY 0x01
+
+/* scepfsDevctl on the disk ("hdd0:"). */
+#define HDIOC_TOTALSECTOR 0x4802 /* the size of the disk, in sectors */
+
+/* scepfsDevctl on a mounted partition ("pfs0:"). */
+#define PDIOC_ZONESZ 0x5001   /* the size of a zone, in bytes */
+#define PDIOC_ZONEFREE 0x5002 /* the number of free zones */
+
+/* The partitions scepfsDread lists on "hdd0:": stat.mode is the type, stat.size the size in sectors. A partition pfsd
+   makes is a power of two from 128 MB to 32 GB in size, and starts at a multiple of its size. */
+#define APA_TYPE_FREE 0x0000             /* free space, "__empty" */
+#define APA_MIN_PART_SECTORS 0x40000     /* 128 MB */
+#define APA_MAX_PART_SECTORS 0x4000000   /* 32 GB */
+#define APA_SECTORS_PER_MB 2048
+
 #ifdef __cplusplus
 extern "C" {
 #endif

@@ -8,6 +8,9 @@
 
 #include "tryabstfs.h"
 
+/* TRYPFSProxy::Mount fails with this minus the errno of scepfsMount. */
+#define TRYPFS_ERR_BASE (-27400)
+
 class TRYPFSProxy : public TRYAbstFS {
 public:
 	/* 0x004 */ int openFileCount;     // files open: Open++, Close--, checked by UMount
