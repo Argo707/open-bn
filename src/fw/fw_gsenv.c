@@ -1,8 +1,9 @@
 /*
- * Current GS state of the fw framework (frame counter, output device, gs_env)
- * with its getters, and the GS buffer chain setup.
+ * Current GS state of the fw framework (frame counter, field flag odev, gs_env)
+ * with its getters, and the setup of the framework GS buffers.
  */
 
+#include <linux/ps2/gs.h>
 #include "fw.h"
 #include "fw_gsenv.h"
 #include "fw_pk.h"
@@ -27,7 +28,7 @@ void fwGetScreenSize(int *w, int *h)
 	*h = gs_env.visHeight;
 }
 
-/* Current field (1 = odd) in FRAME mode, 0 in FIELD mode. */
+/* Field of the frame being drawn (1 = odd) in FRAME mode, 0 in FIELD mode. */
 int fwGsGetOddEven(void)
 {
 	gs_env.multiBuffer = 1;
@@ -49,8 +50,8 @@ int fwGsGetOddEven_SingleBuffer(void)
 }
 
 /* Drawing origin offset in 12.4 fixed point, half a line lower on the odd
- * field. The multi-buffer variant polls fwHigIsAfterKick and sets the field
- * flag afterwards, the single-buffer one clears it. */
+ * field. The multi-buffer variant polls fwHigIsAfterKick and sets
+ * gs_env.multiBuffer afterwards, the single-buffer one clears it. */
 void fwGetXYOffset(int *outX, int *outY, int *outOddEven)
 {
 	int oddEven;
@@ -81,22 +82,22 @@ void fwGetXYOffset_SingleBuffer(int *outX, int *outY, int *outOddEven)
 		oddEven = gs_env.oddEven;
 
 	p = &gs_env.originX;
-	w = p[-2];
+	w = p[-2]; /* visWidth */
 	x = p[0];
 	*outX = (x - (w >> 1)) << 4;
 
-	h = p[-1];
+	h = p[-1]; /* visHeight */
 	y = p[1];
 	*outY = ((y - (h >> 1)) << 4) + (oddEven << 3);
 
 	*outOddEven = oddEven;
-	p[3] = 0;
+	p[3] = 0; /* multiBuffer */
 }
 
-void fwGetFBPandZBP(int *fbp, int *unk, int *zbp)
+void fwGetFBPandZBP(int *fbp, int *fbp2, int *zbp)
 {
 	*fbp = gs_env.fbp;
-	*unk = gs_env.unk_34;
+	*fbp2 = gs_env.fbp2;
 	*zbp = gs_env.zbp;
 }
 
@@ -105,50 +106,56 @@ int fwGsGetFrameCounter(void)
 	return frame;
 }
 
-/* Allocates the framework GS buffers for video mode 1 (1024x768), 2 (640x448)
- * or default (640x224): each buffer starts where the previous ones end. Mode 1
- * has no Z buffer (*pZ = -1) and enables dithering instead; *pNone is always -1.
- * pTexLarge (448x320) and pTexSmall (256x192) are off-screen buffers after them. */
+/* Allocates the framework GS buffers for a FW_GSBUF_* layout (640x224 by default):
+ * each buffer starts where the previous ones end. FW_GSBUF_1024x768 has no Z buffer
+ * (*pZ = -1) and enables dithering instead; *pNone is always -1. pTexLarge (448x320)
+ * and pTexSmall (256x192) are off-screen buffers after them. */
 int fwGsBufInit(int mode, int *pDraw, int *pDisp, int *pZ, int *pNone, int *pTexLarge, int *pTexSmall)
 {
-	long long dthe = 0x6071243571603524LL;
+	long long dthe = FW_GS_DIMX;
 
 	switch (mode) {
-	case 1:
-		*pDraw = fwGsSetBufEnv(0, 2, 1024, 768, 0, 50, 1);
-		*pDisp = fwGsSetBufEnv(fwGsGetBufSize(*pDraw), 2, 1024, 768, 0, 50, 1);
+	case FW_GSBUF_1024x768:
+		*pDraw = fwGsSetBufEnv(0, PS2_GS_PSMCT16, 1024, 768, FW_ZTEST_OFF, PS2_GS_PSMZ16, 1);
+		*pDisp =
+		    fwGsSetBufEnv(fwGsGetBufSize(*pDraw), PS2_GS_PSMCT16, 1024, 768, FW_ZTEST_OFF, PS2_GS_PSMZ16, 1);
 		*pZ = -1;
 		*pNone = -1;
-		*pTexLarge = fwGsSetBufEnv(fwGsGetBufSize(*pDraw) + fwGsGetBufSize(*pDisp), 0, 448, 320, 0, 48, 1);
+		*pTexLarge = fwGsSetBufEnv(fwGsGetBufSize(*pDraw) + fwGsGetBufSize(*pDisp), PS2_GS_PSMCT32, 448, 320,
+		    FW_ZTEST_OFF, PS2_GS_PSMZ32, 1);
 		*pTexSmall = fwGsSetBufEnv(fwGsGetBufSize(*pDraw) + fwGsGetBufSize(*pDisp) + fwGsGetBufSize(*pTexLarge),
-		    0, 256, 192, 0, 48, 1);
+		    PS2_GS_PSMCT32, 256, 192, FW_ZTEST_OFF, PS2_GS_PSMZ32, 1);
 		fwGsSetDthe(*pDraw, &dthe);
 		fwGsSetDthe(*pDisp, &dthe);
 		break;
-	case 2:
-		*pDraw = fwGsSetBufEnv(0, 0, 640, 448, 0, 50, 1);
-		*pDisp = fwGsSetBufEnv(fwGsGetBufSize(*pDraw), 0, 640, 448, 0, 50, 1);
-		*pZ = fwGsSetBufEnv(fwGsGetBufSize(*pDraw) + fwGsGetBufSize(*pDisp), 2, 640, 448, 3, 58, 1);
+	case FW_GSBUF_640x448:
+		*pDraw = fwGsSetBufEnv(0, PS2_GS_PSMCT32, 640, 448, FW_ZTEST_OFF, PS2_GS_PSMZ16, 1);
+		*pDisp =
+		    fwGsSetBufEnv(fwGsGetBufSize(*pDraw), PS2_GS_PSMCT32, 640, 448, FW_ZTEST_OFF, PS2_GS_PSMZ16, 1);
+		*pZ = fwGsSetBufEnv(fwGsGetBufSize(*pDraw) + fwGsGetBufSize(*pDisp), PS2_GS_PSMCT16, 640, 448,
+		    PS2_GS_ZGREATER, PS2_GS_PSMZ16S, 1);
 		*pNone = -1;
-		*pTexLarge = fwGsSetBufEnv(fwGsGetBufSize(*pDraw) + fwGsGetBufSize(*pDisp) + fwGsGetBufSize(*pZ), 0,
-		    448, 320, 0, 48, 1);
+		*pTexLarge = fwGsSetBufEnv(fwGsGetBufSize(*pDraw) + fwGsGetBufSize(*pDisp) + fwGsGetBufSize(*pZ),
+		    PS2_GS_PSMCT32, 448, 320, FW_ZTEST_OFF, PS2_GS_PSMZ32, 1);
 		*pTexSmall = fwGsSetBufEnv(fwGsGetBufSize(*pDraw) + fwGsGetBufSize(*pDisp) + fwGsGetBufSize(*pZ)
 		        + fwGsGetBufSize(*pTexLarge),
-		    0, 256, 192, 0, 48, 1);
+		    PS2_GS_PSMCT32, 256, 192, FW_ZTEST_OFF, PS2_GS_PSMZ32, 1);
 		fwGsAttachZBuf(*pDraw, *pZ);
 		fwGsAttachZBuf(*pDisp, *pZ);
 		break;
-	case 0:
+	case FW_GSBUF_640x224:
 	default:
-		*pDraw = fwGsSetBufEnv(0, 0, 640, 224, 0, 48, 1);
-		*pDisp = fwGsSetBufEnv(fwGsGetBufSize(*pDraw), 0, 640, 224, 0, 48, 1);
-		*pZ = fwGsSetBufEnv(fwGsGetBufSize(*pDraw) + fwGsGetBufSize(*pDisp), 0, 640, 224, 3, 48, 1);
+		*pDraw = fwGsSetBufEnv(0, PS2_GS_PSMCT32, 640, 224, FW_ZTEST_OFF, PS2_GS_PSMZ32, 1);
+		*pDisp =
+		    fwGsSetBufEnv(fwGsGetBufSize(*pDraw), PS2_GS_PSMCT32, 640, 224, FW_ZTEST_OFF, PS2_GS_PSMZ32, 1);
+		*pZ = fwGsSetBufEnv(fwGsGetBufSize(*pDraw) + fwGsGetBufSize(*pDisp), PS2_GS_PSMCT32, 640, 224,
+		    PS2_GS_ZGREATER, PS2_GS_PSMZ32, 1);
 		*pNone = -1;
-		*pTexLarge = fwGsSetBufEnv(fwGsGetBufSize(*pDraw) + fwGsGetBufSize(*pDisp) + fwGsGetBufSize(*pZ), 0,
-		    448, 320, 0, 48, 1);
+		*pTexLarge = fwGsSetBufEnv(fwGsGetBufSize(*pDraw) + fwGsGetBufSize(*pDisp) + fwGsGetBufSize(*pZ),
+		    PS2_GS_PSMCT32, 448, 320, FW_ZTEST_OFF, PS2_GS_PSMZ32, 1);
 		*pTexSmall = fwGsSetBufEnv(fwGsGetBufSize(*pDraw) + fwGsGetBufSize(*pDisp) + fwGsGetBufSize(*pZ)
 		        + fwGsGetBufSize(*pTexLarge),
-		    0, 256, 192, 0, 48, 1);
+		    PS2_GS_PSMCT32, 256, 192, FW_ZTEST_OFF, PS2_GS_PSMZ32, 1);
 		fwGsAttachZBuf(*pDraw, *pZ);
 		fwGsAttachZBuf(*pDisp, *pZ);
 		break;

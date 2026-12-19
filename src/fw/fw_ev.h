@@ -12,14 +12,15 @@
 extern "C" {
 #endif
 
-int fwEvRegistCbfunc(int handle, int cbHandle);
-int fwEvReleaseCbfunc(int handle, int cbHandle);
-int fwEvRegistHandle(int handle, int mode, int unused3);
+/* `callback` is a void (*)(void) passed as an int; 0 is none. */
+int fwEvRegistCbfunc(int handle, int callback);
+int fwEvReleaseCbfunc(int handle, int callback);
+int fwEvRegistHandle(int handle, int mode, int unused);
 int fwEvReleaseHandle(int handle);
-int fwEvClearCounter(int code);
-int fwEvClearCounterAll(int which);
-int fwEvSetSyncCount(int handle, int val);
-int fwEvSyncWait(int handle, int val);
+int fwEvClearCounter(int handle);
+int fwEvClearCounterAll(int handle);
+int fwEvSetSyncCount(int handle, int count);
+int fwEvSyncWait(int handle, int keepExcess);
 int fwEvStartThread(void);
 int fwEvFinishThread(void);
 

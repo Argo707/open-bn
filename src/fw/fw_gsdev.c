@@ -15,17 +15,19 @@
 #include <linux/ps2/ee.h>
 #include "ps2gs.h"
 #include "ps2vpu.h"
+#include "fw_libgraph.h"
 #include "fw.h"
 #include "fw_ev.h"
 #include "fw_gsdev.h"
 #include "fw_pk.h"
 #include "gfx/tm.h"
 
+#define FW_CB_MAX 1024 /* callbacks per hook */
 
-/* Callbacks registered on one of the three framework hooks (up to 1024). */
+/* Callbacks registered on one of the three framework hooks. */
 typedef struct {
 	int count;
-	void (*slots[1024])(void);
+	void (*slots[FW_CB_MAX])(void);
 } fwCbQueue;
 
 int g_fd_gs;
@@ -48,8 +50,8 @@ static int g_fwGsStoreImageBuf = -1;
 static int g_fwGsNotReadyFrames = 0;
 static int g_fwGsPackerReady = 0;
 
-/* Private copies of pieces of libps2dev (gs_open.c, gs_gparam.c, gs_reset.c);
- * they use the exported ps2_gs_get_gparam(). */
+/* Private copies of pieces of libps2dev (gs_open.c, gs_gparam.c, gs_reset.c, gs_dbuff.c)
+ * and the helpers around them; they use the exported ps2_gs_get_gparam(). */
 static int fwVc_gsSyncV(void);
 static int fwVc_releaseDevice(void);
 static int fwVc_setCrtMode(void);
@@ -70,6 +72,7 @@ int fwGsClearDrawBuf(int handle)
 	return 0;
 }
 
+/* Asks the next per-frame callback to reapply the CRT mode. */
 int fwGsUpdateStatus(void)
 {
 	pthread_mutex_lock(&g_fwGsUMutex);
@@ -78,9 +81,11 @@ int fwGsUpdateStatus(void)
 	return 1;
 }
 
+/* Returns and clears the request of fwGsUpdateStatus. */
 int fwGsCheckUpdateStatus(void)
 {
 	int old;
+
 	pthread_mutex_lock(&g_fwGsUMutex);
 	old = g_fwGsUpdated;
 	g_fwGsUpdated = 0;
@@ -99,10 +104,11 @@ int fwGsRegistDBuf(int disp, int draw, int flag)
 	return 1;
 }
 
-/* Returns disp/draw, and the flag if both are >= 0, else -1. */
+/* Reads the registered double buffer into disp/draw; returns its flag, or -1 if either is unset. */
 int fwGsCheckRegDBuf(int *disp, int *draw)
 {
 	int result;
+
 	pthread_mutex_lock(&g_fwGsRegMutex);
 	*disp = g_fwGsDBufDisp;
 	*draw = g_fwGsDBufDraw;
@@ -127,6 +133,7 @@ int fwGsRegistCrtBlendBuf(int disp, int spare)
 int fwGsCheckCrtBlendBuf(int *disp, int *spare)
 {
 	int result;
+
 	pthread_mutex_lock(&g_fwGsRegMutex);
 	*disp = g_fwGsCrtDisp;
 	*spare = g_fwGsCrtSpare;
@@ -155,9 +162,11 @@ static int fwVc_gsSyncV(void)
 	return 1; /* odd */
 }
 
+/* Counts a frame and updates odev from the field bit of CSR; returns the frame count. */
 int fwGsCountFrameOdev(void)
 {
 	int r;
+
 	frame++;
 	r = fwVc_gsSyncV();
 	odev = ((unsigned)r < 1);
@@ -189,6 +198,7 @@ int fwGsFlipRegDispBuf(int disp, int draw, int flag)
 int fwGsFlipCrtBlendBuf(int disp, int spare, int draw)
 {
 	int result;
+
 	if (disp != draw) {
 		result = disp;
 		pthread_mutex_lock(&g_fwGsRegMutex);
@@ -204,9 +214,8 @@ int fwGsFlipCrtBlendBuf(int disp, int spare, int draw)
 	return result;
 }
 
-/* The first argument is not used. Flip the registered double buffer: -1 if it
- * is incomplete, -2 if its flag is 1 and notReady is set; also flips the
- * crtBlend pair when one is registered. */
+/* Flips the registered double buffer, and the crtBlend pair if one is registered: -1 if
+ * the double buffer is incomplete, -2 if its flag is 1 and notReady is set. */
 int fwGsFlipRegDBuf(int unused, int notReady)
 {
 	int disp, draw, flag, result, crtDisp, crtSpare, crtStatus;
@@ -227,9 +236,9 @@ int fwGsFlipRegDBuf(int unused, int notReady)
 	return result;
 }
 
-/* Per-frame callback: count the frame, flip the double buffer (passing the
- * number of frames the DMA packer was not ready), reapply the CRT mode after a
- * status update, then kick the DMA chain. */
+/* Per-frame callback: counts the frame, flips the double buffer (passing how many frames
+ * the DMA packer was not ready), reapplies the CRT mode after a status update and kicks
+ * the DMA chain. */
 int fwGsFlipRegDBuf_cb(void)
 {
 	int count = fwGsCountFrameOdev();
@@ -251,9 +260,11 @@ int fwGsFlipRegDBuf_cb(void)
 	return fwPkKickChainBuf((void *)g_fwGsPackerReady, result);
 }
 
+/* Closes the DMA chain, waits for the vertical blank and clears the draw buffer. */
 int fwPkSyncV(void)
 {
 	int result, draw;
+
 	fwPkFlipChainBuf();
 	tmSync();
 	result = fwEvSyncWait(PS2EV_N_VBSTART, 0);
@@ -262,7 +273,7 @@ int fwPkSyncV(void)
 	return result;
 }
 
-/* VU0 is not directly accessible from PS2 Linux userland. */
+/* Not supported: always fails. */
 int fwVcInitEnable(int enable)
 {
 	return -1;
@@ -350,8 +361,8 @@ static int fwVc_setCrtMode(void)
 	return 1;
 }
 
-/* ps2_gs_reset() of gs_reset.c: mode 0x8000 is a local full reset, any other
- * mode goes to the library ps2_gs_reset(). */
+/* ps2_gs_reset() of gs_reset.c for FW_GS_RESET_GIF, which resets only the GIF; any other
+ * mode calls the library ps2_gs_reset() for a full reset. */
 static int fwVc_gsReset(int mode, int inter, int omode, int ffmode, int resolution, int refreshRate)
 {
 	ps2_gs_gparam *gp = ps2_gs_get_gparam();
@@ -460,7 +471,7 @@ static int fwVc_gsReset(int mode, int inter, int omode, int ffmode, int resoluti
 	return 0;
 }
 
-/* Opens GS and VPU1 and sets FD_CLOEXEC on both; on error close everything. */
+/* Opens GS and VPU1 and sets FD_CLOEXEC on both; on error closes both. */
 static int fwVc_openDevices(void)
 {
 	g_fd_gs = fwVc_gsOpen(0);
@@ -495,8 +506,8 @@ int fwGsStartDisplay(int disp, int draw, int flag)
 	return 0;
 }
 
-/* Translates (mode, inter, scrmode, ffmode) for fwVc_gsReset: scrmode 26..75
- * is VESA, >= 76 is DTV 720P, anything else NTSC; always 60 Hz. */
+/* Translates the SCE_GS_* video mode for fwVc_gsReset: VESA at 640x480, 800x600 or 1024x768
+ * (1280x1024 falls back to 640x480), DTV 720P above the VESA modes, NTSC below; always 60 Hz. */
 static int fwGs_resetVideoMode(int mode, int inter, int scrmode, int ffmode)
 {
 	int omode = PS2_GS_NTSC;
@@ -504,30 +515,30 @@ static int fwGs_resetVideoMode(int mode, int inter, int scrmode, int ffmode)
 	int ff = (ffmode == FW_FF_FRAME) ? PS2_GS_FRAME : PS2_GS_FIELD;
 	int interlace = (inter == 1);
 
-	if (scrmode >= 26 && scrmode < 76) {
+	if (scrmode >= SCE_GS_VESA1A && scrmode <= SCE_GS_VESA4B) {
 		omode = PS2_GS_VESA;
 		switch (scrmode) {
-		case 42:
-		case 43:
-		case 44:
-		case 45:
-		case 46:
+		case SCE_GS_VESA2A:
+		case SCE_GS_VESA2B:
+		case SCE_GS_VESA2C:
+		case SCE_GS_VESA2D:
+		case SCE_GS_VESA2E:
 			res = PS2_GS_800x600;
 			break;
 
-		case 59:
-		case 60:
-		case 61:
-		case 62:
+		case SCE_GS_VESA3B:
+		case SCE_GS_VESA3C:
+		case SCE_GS_VESA3D:
+		case SCE_GS_VESA3E:
 			res = PS2_GS_1024x768;
 			break;
 
-		case 26:
+		case SCE_GS_VESA1A:
 		default:
 			res = PS2_GS_640x480;
 			break;
 		}
-	} else if (scrmode >= 76) {
+	} else if (scrmode > SCE_GS_VESA4B) {
 		omode = PS2_GS_DTV;
 		res = PS2_GS_720P;
 	}
@@ -544,52 +555,51 @@ int fwGsInitDevice(int mode, int inter, int scrmode, int ffmode)
 	gs_env.interlace = inter;
 	gs_env.videoMode = scrmode;
 	gs_env.multiBuffer = 0;
-	gs_env.originX = 2048;
-	gs_env.originY = 2048;
+	gs_env.originX = FW_GS_ORIGIN;
+	gs_env.originY = FW_GS_ORIGIN;
 	gs_env.oddEven = 0;
-	gs_env.unk_44 = 0;
+	gs_env.reserved = 0;
 
 	result = fwVc_openDevices();
 	fwGs_resetVideoMode(mode, inter, scrmode, ffmode);
 	return result;
 }
 
-/* Resets the frame counter, sets ffMode/interlace/videoMode of gs_env from the low byte
- * of mode (FW_GS_*), opens the device and
- * set up the buffer table. */
+/* Resets the frame counter, sets gs_env up for the FW_GS_* preset in the low byte of mode,
+ * opens the devices and sets up the buffer table. */
 int fwGsInitAll(int mode)
 {
-	int hiByte = mode & 0xff00;
-	int kind = mode & 0xff;
+	int resetMode = mode & 0xff00;
+	int preset = mode & 0xff;
 	int result;
 
 	frame = 0;
 
-	switch (kind) {
+	switch (preset) {
 	case FW_GS_VESA_1024x768:
 		gs_env.ffMode = FW_FF_FIELD;
 		gs_env.interlace = 0;
-		gs_env.videoMode = 59;
+		gs_env.videoMode = SCE_GS_VESA3B;
 		break;
 	case FW_GS_NTSC_FIELD:
 		gs_env.ffMode = FW_FF_FIELD;
 		gs_env.interlace = 1;
-		gs_env.videoMode = 2;
+		gs_env.videoMode = SCE_GS_NTSC;
 		break;
 	case FW_GS_DTV_720P:
 		gs_env.ffMode = FW_FF_FRAME;
 		gs_env.interlace = 0;
-		gs_env.videoMode = 82;
+		gs_env.videoMode = SCE_GS_DTV720P;
 		break;
 	case FW_GS_NTSC_FRAME:
 	default:
 		gs_env.ffMode = FW_FF_FRAME;
 		gs_env.interlace = 1;
-		gs_env.videoMode = 2;
+		gs_env.videoMode = SCE_GS_NTSC;
 		break;
 	}
 
-	result = fwGsInitDevice(hiByte, gs_env.interlace, gs_env.videoMode, gs_env.ffMode);
+	result = fwGsInitDevice(resetMode, gs_env.interlace, gs_env.videoMode, gs_env.ffMode);
 	fwGsInitBufEnv();
 	return result;
 }
@@ -640,10 +650,11 @@ int fwGsReleaseAll(void)
 }
 
 /* Arms the framebuffer dump to `file` for the next _fwGsStoreImage_cb; -1 when no
- * double buffer is registered. */
+ * double buffer is registered or file is NULL. */
 int fwGsStoreImage(const char *file)
 {
 	int disp = g_fwGsDBufDisp;
+
 	if (disp < 0 || !file)
 		return -1;
 	g_fwGsStoreImageBuf = disp;
@@ -651,8 +662,8 @@ int fwGsStoreImage(const char *file)
 	return 0;
 }
 
-/* Framebuffer dump armed by fwGsStoreImage: suspend the periodic flip, read the
- * image back from the GS, write it to the file and restore the flip. */
+/* Framebuffer dump armed by fwGsStoreImage: suspends the periodic flip, reads the image
+ * back from the GS, writes it to the file and restores the flip. */
 int _fwGsStoreImage_cb(void)
 {
 	int disp, draw;
@@ -668,7 +679,7 @@ int _fwGsStoreImage_cb(void)
 	fwEvReleaseHandle(PS2EV_N_VBSTART);
 	fwEvReleaseHandle(PS2EV_N_FINISH);
 
-	mem = malloc(0x12c010);
+	mem = malloc(640 * 480 * 4 + 16); /* a 640x480 32-bit image, aligned to 16 bytes */
 	buf = ((int)mem + 15) >> 4 << 4;
 	size = _fwGsStoreImage(g_fwGsStoreImageBuf, buf);
 	g_fwGsStoreImageBuf = -1;
@@ -711,37 +722,39 @@ void fwInitCallBack_All(void)
 	preDmaKick.count = 0;
 }
 
+/* Appends cb to the queue; returns the free slots left, or -1 if the queue is full. */
 int fwSetCallBack_PreGsSync(void (*cb)(void))
 {
-	if (preGsSync.count >= 1024)
+	if (preGsSync.count >= FW_CB_MAX)
 		return -1;
 	preGsSync.slots[preGsSync.count] = cb;
 	preGsSync.count++;
-	return 1024 - preGsSync.count;
+	return FW_CB_MAX - preGsSync.count;
 }
 
 int fwSetCallBack_PostGsSync(void (*cb)(void))
 {
-	if (postGsSync.count >= 1024)
+	if (postGsSync.count >= FW_CB_MAX)
 		return -1;
 	postGsSync.slots[postGsSync.count] = cb;
 	postGsSync.count++;
-	return 1024 - postGsSync.count;
+	return FW_CB_MAX - postGsSync.count;
 }
 
 int fwSetCallBack_PreDmaKick(void (*cb)(void))
 {
-	if (preDmaKick.count >= 1024)
+	if (preDmaKick.count >= FW_CB_MAX)
 		return -1;
 	preDmaKick.slots[preDmaKick.count] = cb;
 	preDmaKick.count++;
-	return 1024 - preDmaKick.count;
+	return FW_CB_MAX - preDmaKick.count;
 }
 
 /* Runs all the callbacks registered on the queue, in order. */
 void fwExecCallBack_PreGsSync(void)
 {
 	int i;
+
 	for (i = 0; i < preGsSync.count; i++)
 		preGsSync.slots[i]();
 }
@@ -749,6 +762,7 @@ void fwExecCallBack_PreGsSync(void)
 void fwExecCallBack_PostGsSync(void)
 {
 	int i;
+
 	for (i = 0; i < postGsSync.count; i++)
 		postGsSync.slots[i]();
 }
@@ -756,6 +770,7 @@ void fwExecCallBack_PostGsSync(void)
 void fwExecCallBack_PreDmaKick(void)
 {
 	int i;
+
 	for (i = 0; i < preDmaKick.count; i++)
 		preDmaKick.slots[i]();
 }
