@@ -1,8 +1,7 @@
 /*
- * The libgraph packet helpers of fw.c (sceGsSetDef*). The environment packets
- * are the types of libps2dev's ps2gs.h, which lays the GS registers out as
- * libgraph does: each register takes one qword pair {data(64), address(64)},
- * and the functions return the packet size in qwords.
+ * The libgraph names used by the fw framework: the video modes, the GIFtag, the LoadImage packet and the
+ * sceGsSetDef* helpers. Their packets are the types of libps2dev's ps2gs.h, one {data, address}
+ * register pair per qword; the helpers return the packet size in qwords.
  */
 
 #ifndef FW_LIBGRAPH_H
@@ -10,8 +9,28 @@
 
 #include "ps2gs.h"
 
-/* LoadImage packet: GIFtag (A+D, 4 registers) + BITBLTBUF/TRXPOS/TRXREG/TRXDIR
- * + a second GIFtag in IMAGE mode with NLOOP = qwords of pixel data. */
+/* Video modes (gs_env.videoMode): VESA<n><x> is a resolution n and a refresh rate x. */
+#define SCE_GS_NTSC 0x02
+#define SCE_GS_PAL 0x03
+#define SCE_GS_VESA1A 0x1a /* 640x480, 60 Hz */
+#define SCE_GS_VESA1B 0x1b /* 72 Hz */
+#define SCE_GS_VESA1C 0x1c /* 75 Hz */
+#define SCE_GS_VESA1D 0x1d /* 85 Hz */
+#define SCE_GS_VESA2A 0x2a /* 800x600, 56 Hz */
+#define SCE_GS_VESA2B 0x2b /* 60 Hz */
+#define SCE_GS_VESA2C 0x2c /* 72 Hz */
+#define SCE_GS_VESA2D 0x2d /* 75 Hz */
+#define SCE_GS_VESA2E 0x2e /* 85 Hz */
+#define SCE_GS_VESA3B 0x3b /* 1024x768, 60 Hz */
+#define SCE_GS_VESA3C 0x3c /* 70 Hz */
+#define SCE_GS_VESA3D 0x3d /* 75 Hz */
+#define SCE_GS_VESA3E 0x3e /* 85 Hz */
+#define SCE_GS_VESA4A 0x4a /* 1280x1024, 60 Hz */
+#define SCE_GS_VESA4B 0x4b /* 75 Hz */
+#define SCE_GS_DTV480P 0x50
+#define SCE_GS_DTV1080I 0x51
+#define SCE_GS_DTV720P 0x52
+
 typedef unsigned int sceGsU128 __attribute__((mode(TI)));
 
 typedef struct {
@@ -43,6 +62,8 @@ typedef struct {
 
 #define SCEGS_CLEAR_TAG(tp)	(*(sceGsU128 *)(tp) = 0)
 
+/* LoadImage packet: an A+D GIFtag, BITBLTBUF/TRXPOS/TRXREG/TRXDIR, then a GIFtag in
+ * IMAGE mode with NLOOP = qwords of pixel data. */
 typedef struct sceGsLoadImage1 {
 	sceGsGifTag giftag0;
 	ps2_gsreg_bitbltbuf bitbltbuf;

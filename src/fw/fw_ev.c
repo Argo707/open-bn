@@ -1,6 +1,6 @@
 /*
- * fw framework event handling over /dev/ps2event: the sync thread, the per-event
- * wait tables and their callbacks.
+ * Event handling of the fw framework over /dev/ps2event: the sync thread, the
+ * per-event wait tables and their callbacks.
  */
 
 #include <stdio.h>
@@ -13,10 +13,17 @@
 #include "fw_ev.h"
 #include "fw_gsdev.h"
 
-/* One entry of an event wait table (11 tables of 4 entries). */
+/* One table of wait entries per event, PS2EV_N_VBSTART to PS2EV_N_VSYNC (there is no event 7). */
+#define FWEV_NUM_TABLES 11
+#define FWEV_TABLE_SIZE 4
+
+/* g_fd_event while the sync thread could not open /dev/ps2event. */
+#define FWEV_FD_OPEN_FAILED -30
+
+/* A thread waiting for an event. */
 typedef struct {
 	/* 0x00 */ int inUse;
-	/* 0x04 */ int unk_04;
+	/* 0x04 */ int reserved; /* unused, but part of the layout */
 	/* 0x08 */ int event;        /* event of the table, -1 = free */
 	/* 0x0C */ int targetCount;
 	/* 0x10 */ int count;
@@ -36,17 +43,17 @@ static pthread_mutex_t g_fwEvMaskMutex = PTHREAD_MUTEX_INITIALIZER;
 pthread_mutex_t g_mutex_event;
 pthread_cond_t g_cond_event;
 static pthread_t g_fwEvThreadId;
-static FwEvEntry g_fwEvTable0[4];
-static FwEvEntry g_fwEvTable1[4];
-static FwEvEntry g_fwEvTable2[4];
-static FwEvEntry g_fwEvTable3[4];
-static FwEvEntry g_fwEvTable4[4];
-static FwEvEntry g_fwEvTable5[4];
-static FwEvEntry g_fwEvTable6[4];
-static FwEvEntry g_fwEvTable7[4];
-static FwEvEntry g_fwEvTable8[4];
-static FwEvEntry g_fwEvTable9[4];
-static FwEvEntry g_fwEvTable10[4];
+static FwEvEntry g_fwEvTable0[FWEV_TABLE_SIZE];
+static FwEvEntry g_fwEvTable1[FWEV_TABLE_SIZE];
+static FwEvEntry g_fwEvTable2[FWEV_TABLE_SIZE];
+static FwEvEntry g_fwEvTable3[FWEV_TABLE_SIZE];
+static FwEvEntry g_fwEvTable4[FWEV_TABLE_SIZE];
+static FwEvEntry g_fwEvTable5[FWEV_TABLE_SIZE];
+static FwEvEntry g_fwEvTable6[FWEV_TABLE_SIZE];
+static FwEvEntry g_fwEvTable7[FWEV_TABLE_SIZE];
+static FwEvEntry g_fwEvTable8[FWEV_TABLE_SIZE];
+static FwEvEntry g_fwEvTable9[FWEV_TABLE_SIZE];
+static FwEvEntry g_fwEvTable10[FWEV_TABLE_SIZE];
 static int g_fwEvEnabled;          /* mask of the enabled events */
 
 static FwEvEntry *fwEv_getTableBase(int which);
@@ -85,8 +92,8 @@ static FwEvEntry *fwEv_getTableBase(int which)
 	}
 }
 
-/* Disables all events, then clears the 4 entries of each of the 11 tables
- * (event = -1) and inits their condition variable and mutex. Returns 0. */
+/* Clears the event mask, then every entry of every table (event = -1), and inits
+ * their condition variable and mutex. Returns 0. */
 static int fwEv_initAllTables(void)
 {
 	int i, j;
@@ -96,10 +103,9 @@ static int fwEv_initAllTables(void)
 	pthread_mutex_unlock(&g_fwEvMaskMutex);
 
 	i = 0;
-	while (i < 11) {
+	while (i < FWEV_NUM_TABLES) {
 		FwEvEntry *base;
 		int next;
-
 		switch (i) {
 		case 0:
 			base = g_fwEvTable0;
@@ -138,9 +144,9 @@ static int fwEv_initAllTables(void)
 			return -1;
 		}
 		next = i + 1;
-		for (j = 0; j < 4; j++) {
+		for (j = 0; j < FWEV_TABLE_SIZE; j++) {
 			base[j].inUse = 0;
-			base[j].unk_04 = 0;
+			base[j].reserved = 0;
 			base[j].event = -1;
 			base[j].targetCount = 0;
 			base[j].count = 0;
@@ -174,8 +180,8 @@ static int fwEv_enableEvent(int which)
 	return result;
 }
 
-/* Disables event `which` unless an entry of its table is still armed. Returns 0,
- * -1 if an entry is still armed, 1 if the ioctl fails. */
+/* Disables event `which` unless an entry of its table is still in use. Returns 0,
+ * -1 if an entry is still in use, 1 if the ioctl fails. */
 static int fwEv_disableEvent(int which)
 {
 	FwEvEntry *tab = fwEv_getTableBase(which);
@@ -185,7 +191,7 @@ static int fwEv_disableEvent(int which)
 	pthread_mutex_lock(&g_fwEvMaskMutex);
 	result = 0;
 	if (((g_fwEvEnabled >> which) & 1) != 0) {
-		for (i = 0; i < 4; i++) {
+		for (i = 0; i < FWEV_TABLE_SIZE; i++) {
 			pthread_mutex_lock(&tab[i].mutex);
 			if (tab[i].inUse)
 				result = -1;
@@ -205,8 +211,8 @@ static int fwEv_disableEvent(int which)
 }
 
 /* If the current thread already has an entry, updates its callback (when
- * cbHandle != 0); otherwise claims the first free entry for it. */
-int fwEvRegistCbfunc(int handle, int cbHandle)
+ * `callback` is not 0); otherwise claims the first free entry for it. */
+int fwEvRegistCbfunc(int handle, int callback)
 {
 	pthread_t self;
 	FwEvEntry *tab;
@@ -217,11 +223,11 @@ int fwEvRegistCbfunc(int handle, int cbHandle)
 	tab = fwEv_getTableBase(handle);
 
 	found = 0;
-	for (i = 0; i < 4; i++) {
+	for (i = 0; i < FWEV_TABLE_SIZE; i++) {
 		pthread_mutex_lock(&tab[i].mutex);
 		if (!found && tab[i].inUse != 0 && pthread_equal(tab[i].thread, self)) {
-			if (cbHandle != 0)
-				tab[i].callback = cbHandle;
+			if (callback != 0)
+				tab[i].callback = callback;
 			found = 1;
 		}
 		pthread_mutex_unlock(&tab[i].mutex);
@@ -230,18 +236,18 @@ int fwEvRegistCbfunc(int handle, int cbHandle)
 	}
 
 	if (!found) {
-		for (i = 0; i < 4; i++) {
+		for (i = 0; i < FWEV_TABLE_SIZE; i++) {
 			pthread_mutex_lock(&tab[i].mutex);
 			if (tab[i].inUse == 0 && !found) {
 				tab[i].inUse = 1;
-				tab[i].unk_04 = 0;
+				tab[i].reserved = 0;
 				tab[i].targetCount = 1;
 				tab[i].count = 0;
 				tab[i].totalCount = 0;
 				tab[i].event = handle;
 				tab[i].pid = getpid();
 				tab[i].thread = pthread_self();
-				tab[i].callback = cbHandle;
+				tab[i].callback = callback;
 				found = 1;
 			}
 			pthread_mutex_unlock(&tab[i].mutex);
@@ -254,8 +260,8 @@ int fwEvRegistCbfunc(int handle, int cbHandle)
 }
 
 /* If the current thread has an entry with a callback, clears the callback;
- * otherwise (cbHandle == 0) frees its entry without a callback. */
-int fwEvReleaseCbfunc(int handle, int cbHandle)
+ * otherwise, when `callback` is 0, frees its entry. */
+int fwEvReleaseCbfunc(int handle, int callback)
 {
 	pthread_t self;
 	FwEvEntry *tab;
@@ -266,7 +272,7 @@ int fwEvReleaseCbfunc(int handle, int cbHandle)
 	tab = fwEv_getTableBase(handle);
 
 	found = 0;
-	for (i = 0; i < 4; i++) {
+	for (i = 0; i < FWEV_TABLE_SIZE; i++) {
 		pthread_mutex_lock(&tab[i].mutex);
 		if (!found && tab[i].inUse != 0 && tab[i].callback != 0 && pthread_equal(tab[i].thread, self)) {
 			tab[i].callback = 0;
@@ -277,13 +283,13 @@ int fwEvReleaseCbfunc(int handle, int cbHandle)
 			break;
 	}
 
-	if (!found && cbHandle == 0) {
-		for (i = 0; i < 4; i++) {
+	if (!found && callback == 0) {
+		for (i = 0; i < FWEV_TABLE_SIZE; i++) {
 			pthread_mutex_lock(&tab[i].mutex);
 			if (!found && tab[i].inUse != 0 && tab[i].callback == 0 && pthread_equal(tab[i].thread, self)) {
 				found = 1;
 				tab[i].inUse = 0;
-				tab[i].unk_04 = 0;
+				tab[i].reserved = 0;
 				tab[i].targetCount = 0;
 				tab[i].count = 0;
 				tab[i].totalCount = 0;
@@ -302,8 +308,8 @@ int fwEvReleaseCbfunc(int handle, int cbHandle)
 }
 
 /* Registers the current thread on the event table and enables the event; mode must
- * be 0. The third argument is not used. */
-int fwEvRegistHandle(int handle, int mode, int unused3)
+ * be 0. */
+int fwEvRegistHandle(int handle, int mode, int unused)
 {
 	if (mode)
 		return -1;
@@ -312,7 +318,8 @@ int fwEvRegistHandle(int handle, int mode, int unused3)
 	return 0;
 }
 
-/* Releases the current thread entry and disables the event if it was the last. */
+/* Frees the entry of the current thread (only clears its callback, if it has
+ * one) and disables the event when no entry is left. */
 int fwEvReleaseHandle(int handle)
 {
 	fwEvReleaseCbfunc(handle, 0);
@@ -321,7 +328,7 @@ int fwEvReleaseHandle(int handle)
 }
 
 /* Clears the current count of the first entry of the current thread. */
-int fwEvClearCounter(int code)
+int fwEvClearCounter(int handle)
 {
 	pthread_t self;
 	FwEvEntry *tab;
@@ -329,7 +336,7 @@ int fwEvClearCounter(int code)
 	int i;
 
 	self = pthread_self();
-	tab = fwEv_getTableBase(code);
+	tab = fwEv_getTableBase(handle);
 
 	result = 0;
 	i = 0;
@@ -343,16 +350,16 @@ int fwEvClearCounter(int code)
 		if (result)
 			break;
 		i++;
-	} while (i < 4);
+	} while (i < FWEV_TABLE_SIZE);
 
 	return result;
 }
 
 /* Clears the current count of every entry in use. */
-int fwEvClearCounterAll(int which)
+int fwEvClearCounterAll(int handle)
 {
 	int result;
-	FwEvEntry *tab = fwEv_getTableBase(which);
+	FwEvEntry *tab = fwEv_getTableBase(handle);
 	int i;
 
 	result = 0;
@@ -366,13 +373,13 @@ int fwEvClearCounterAll(int which)
 			pthread_mutex_unlock(&tab[i].mutex);
 		}
 		i++;
-	} while (i < 4);
+	} while (i < FWEV_TABLE_SIZE);
 
 	return result;
 }
 
 /* Sets the target count of the first entry of the current thread. */
-int fwEvSetSyncCount(int handle, int val)
+int fwEvSetSyncCount(int handle, int count)
 {
 	pthread_t self;
 	FwEvEntry *tab;
@@ -387,22 +394,22 @@ int fwEvSetSyncCount(int handle, int val)
 	do {
 		if (tab[i].inUse != 0 && pthread_equal(tab[i].thread, self)) {
 			pthread_mutex_lock(&tab[i].mutex);
-			tab[i].targetCount = val;
+			tab[i].targetCount = count;
 			found = 1;
 			pthread_mutex_unlock(&tab[i].mutex);
 		}
 		if (found)
 			break;
 		i++;
-	} while (i < 4);
+	} while (i < FWEV_TABLE_SIZE);
 
 	return found;
 }
 
 /* Waits on the condition variable of the current thread entry, unless the
- * target count is already reached and val != 0. Returns the current count, then
- * resets it (val == 0) or subtracts the target from it. */
-int fwEvSyncWait(int handle, int val)
+ * target count is already reached and keepExcess is set. Returns the current
+ * count, then resets it or, with keepExcess, subtracts the target from it. */
+int fwEvSyncWait(int handle, int keepExcess)
 {
 	pthread_t self;
 	FwEvEntry *tab;
@@ -413,13 +420,13 @@ int fwEvSyncWait(int handle, int val)
 	tab = fwEv_getTableBase(handle);
 
 	result = 0;
-	for (i = 0; i < 4; i++) {
+	for (i = 0; i < FWEV_TABLE_SIZE; i++) {
 		if (tab[i].inUse != 0 && pthread_equal(tab[i].thread, self)) {
 			pthread_mutex_lock(&tab[i].mutex);
-			if (tab[i].count < tab[i].targetCount || val == 0)
+			if (tab[i].count < tab[i].targetCount || keepExcess == 0)
 				pthread_cond_wait(&tab[i].cond, &tab[i].mutex);
 			result = tab[i].count;
-			if (val == 0)
+			if (keepExcess == 0)
 				tab[i].count = 0;
 			else
 				tab[i].count = result - tab[i].targetCount;
@@ -436,6 +443,7 @@ int fwEvSyncWait(int handle, int val)
 static int fwEv_blockEventSignal(void)
 {
 	sigset_t set;
+
 	sigemptyset(&set);
 	sigaddset(&set, SIGUSR2);
 	sigprocmask(SIG_BLOCK, &set, 0);
@@ -443,8 +451,8 @@ static int fwEv_blockEventSignal(void)
 }
 
 /* Starts the sync thread at a priority halfway between SCHED_FIFO min and max,
- * then waits for its "ready" signal unless the event fd is already open or failed
- * (-30). Returns the event fd. */
+ * then waits for its "ready" signal unless the event fd is already open or
+ * failed. Returns the event fd. */
 int fwEvStartThread(void)
 {
 	int minPri, maxPri;
@@ -457,20 +465,20 @@ int fwEvStartThread(void)
 	pthread_mutex_init(&g_mutex_event, 0);
 	pthread_cond_init(&g_cond_event, 0);
 
-	if (pthread_create(&g_fwEvThreadId, 0, fwEv_threadMain, 0) < 0)
+	if (pthread_create(&g_fwEvThreadId, 0, fwEv_threadMain, 0) < 0) /* NOTE: bug: errors are positive */
 		return -1;
 
-	minPri = sched_get_priority_min(1);
-	maxPri = sched_get_priority_max(1);
+	minPri = sched_get_priority_min(SCHED_FIFO);
+	maxPri = sched_get_priority_max(SCHED_FIFO);
 	param.sched_priority = (minPri + maxPri) / 2;
 
 	threadId = g_fwEvThreadId;
-	if (pthread_setschedparam(threadId, 1, &param) < 0)
+	if (pthread_setschedparam(threadId, SCHED_FIFO, &param) < 0)
 		return -2;
 
 	pthread_mutex_lock(&g_mutex_event);
 	if (g_fd_event < 0) {
-		if (g_fd_event != -30)
+		if (g_fd_event != FWEV_FD_OPEN_FAILED)
 			pthread_cond_wait(&g_cond_event, &g_mutex_event);
 	}
 	pthread_mutex_unlock(&g_mutex_event);
@@ -481,6 +489,7 @@ int fwEvStartThread(void)
 int fwEvFinishThread(void)
 {
 	void *retval;
+
 	pthread_cancel(g_fwEvThreadId);
 	pthread_join(g_fwEvThreadId, &retval);
 	return 0;
@@ -488,7 +497,7 @@ int fwEvFinishThread(void)
 
 /* Dispatches one event: adds the driver event count to each entry; when an entry
  * reaches its target, calls its callback (no arguments) and wakes its waiter.
- * Event 0 (VBSTART) first runs the PreDmaKick callbacks and uses trylock. */
+ * VBSTART first runs the PreDmaKick callbacks and uses trylock. */
 static void fwEv_dispatch(int which)
 {
 	int count;
@@ -500,12 +509,12 @@ static void fwEv_dispatch(int which)
 	if (count == 0)
 		return;
 
-	if (which == 0)
+	if (which == PS2EV_N_VBSTART)
 		fwExecCallBack_PreDmaKick();
 
-	for (i = 0; i < 4; i++) {
-		if (which == 0)
-			pthread_mutex_trylock(&tab[i].mutex);
+	for (i = 0; i < FWEV_TABLE_SIZE; i++) {
+		if (which == PS2EV_N_VBSTART)
+			pthread_mutex_trylock(&tab[i].mutex); /* NOTE: bug: updates the entry even if locked */
 		else
 			pthread_mutex_lock(&tab[i].mutex);
 
@@ -522,7 +531,7 @@ static void fwEv_dispatch(int which)
 	}
 }
 
-/* One round of the sync thread: dispatch every enabled event, in order. The
+/* One round of the sync thread: dispatches every enabled event, in order. The
  * mask is reread before each test. */
 static void fwEv_dispatchEnabled(void)
 {
@@ -550,17 +559,16 @@ static void fwEv_dispatchEnabled(void)
 		fwEv_dispatch(PS2EV_N_VSYNC);
 }
 
-/* Cancels the thread of every entry in use in all 11 tables, one table at a
- * time under the mask mutex. */
+/* Cancels the thread of every entry in use, one table at a time under the mask
+ * mutex. */
 static void fwEv_cancelAllThreads(void)
 {
 	int i = 0;
 
-	while (i < 11) {
+	while (i < FWEV_NUM_TABLES) {
 		FwEvEntry *e;
 		FwEvEntry *end;
 		int next;
-
 		switch (i) {
 		case 1:
 			e = g_fwEvTable1;
@@ -600,7 +608,7 @@ static void fwEv_cancelAllThreads(void)
 
 		pthread_mutex_lock(&g_fwEvMaskMutex);
 		next = i + 1;
-		end = e + 4;
+		end = e + FWEV_TABLE_SIZE;
 		do {
 			if (e->inUse != 0)
 				pthread_cancel(e->thread);
@@ -611,16 +619,16 @@ static void fwEv_cancelAllThreads(void)
 	}
 }
 
-/* Opens /dev/ps2event if needed (-30 when the open fails), under g_mutex_event,
- * and wakes fwEvStartThread. Then arm the event signal (SIGUSR2) and sets
- * FD_CLOEXEC. Returns the fd, or -1 if the ioctl fails. */
+/* Opens /dev/ps2event if needed, under g_mutex_event, and wakes fwEvStartThread.
+ * Then arms the event signal (SIGUSR2) and sets FD_CLOEXEC. Returns the fd, or
+ * -1 if the ioctl fails. */
 static int fwEv_openEventFd(void)
 {
 	pthread_mutex_lock(&g_mutex_event);
 	if (g_fd_event < 0) {
 		g_fd_event = open("/dev/ps2event", O_RDWR);
 		if (g_fd_event < 0)
-			g_fd_event = -30;
+			g_fd_event = FWEV_FD_OPEN_FAILED;
 	}
 	pthread_cond_broadcast(&g_cond_event);
 	pthread_mutex_unlock(&g_mutex_event);
@@ -646,10 +654,10 @@ static int fwEv_closeEventFd(void)
 	return 0;
 }
 
-/* Sync thread: ignores the event signal (SIGUSR2), inits the tables, opens the event fd (closed by a
- * cleanup handler) and waits for signals: SIGUSR2 = event arrived -> dispatch,
- * SIGINT = quit -> cancel the registered threads and close the fd. Signals are ignored
- * until the fd is valid. On error writes -1 to the argument. */
+/* Sync thread: inits the tables, opens the event fd (closed by a cleanup handler)
+ * and dispatches the enabled events at each SIGUSR2, taken with sigwait. It ends
+ * when fwEvFinishThread cancels it: SIGINT is not in the wait set, so the quit
+ * branch never runs. */
 static void *fwEv_threadMain(void *arg)
 {
 	sigset_t set;
@@ -669,7 +677,6 @@ static void *fwEv_threadMain(void *arg)
 		goto error;
 	for (;;) {
 		int sig;
-
 		sigwait(&set, &sig);
 		if (g_fd_event < 0)
 			continue;
@@ -685,6 +692,6 @@ static void *fwEv_threadMain(void *arg)
 	return arg;
 
 error:
-	*(int *)arg = -1;
+	*(int *)arg = -1; /* NOTE: bug: arg is NULL (fwEvStartThread), so this faults */
 	return arg;
 }

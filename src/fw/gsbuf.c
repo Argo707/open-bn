@@ -1,29 +1,39 @@
 /*
  * GS frame buffer setup for the display modes (GsBufInit) and two full-screen
  * sprite effects built on it: defocus (blur by down/up-scaling) and a scaled
- * preview window.
+ * preview window. The effects build their packets but never send them.
  */
 
+#include <linux/ps2/ee.h>
+#include <linux/ps2/gs.h>
 #include "fw.h"
 #include "gsbuf.h"
 
-/* An opaque 128-byte GS packet (DMAtag, GIFtag and register data). */
+/* The sprite packet: DMAtag with VIF DIRECT, then a PACKED GIFtag and one qword
+ * for each register. */
+#define SPRITE_NREG 6
+#define SPRITE_QWC (1 + SPRITE_NREG)
+#define SPRITE_GIFTAG PS2_GIFTAG_SET_TOPHALF(1, 1, 0, 0, PS2_GIFTAG_FLG_PACKED, SPRITE_NREG)
+#define SPRITE_REGS                                                                                         \
+	(PS2_GIFTAG_REGS_PRIM | PS2_GIFTAG_REGS_RGBAQ << 4 | PS2_GIFTAG_REGS_UV << 8 | PS2_GIFTAG_REGS_XYZ2 << 12 \
+	    | PS2_GIFTAG_REGS_UV << 16 | PS2_GIFTAG_REGS_XYZ2 << 20)
+#define SPRITE_PRIM                                                                                         \
+	PS2_GS_SETREG_PRIM(PS2_GS_PRIM_PRIM_SPRITE, PS2_GS_PRIM_IIP_FLAT, PS2_GS_PRIM_TME_ON, PS2_GS_PRIM_FGE_OFF, \
+	    PS2_GS_PRIM_ABE_OFF, PS2_GS_PRIM_AA1_OFF, PS2_GS_PRIM_FST_UV, PS2_GS_PRIM_CTXT_CONTEXT1,               \
+	    PS2_GS_PRIM_FIX_NOFIXDDA)
+
+/* A sprite packet built by gsOpBuild. */
 typedef struct GsOp {
-	unsigned char opaque[128];
+	int qw[1 + SPRITE_QWC][4];
 } __attribute__((aligned(16))) GsOp;
 
-/* Frame buffer handles returned by fwGsSetBufEnv (integers, not pointers):
-   fbuf0/fbuf1 draw and display buffers, zbuf0/zbuf1 z-buffers (-1 when the
-   mode has none), tbuf0/tbuf1 the defocus work buffer and its large visible
-   target. */
 int fbuf0;
 int fbuf1;
 int zbuf0;
 int zbuf1;
 int tbuf0;
 int tbuf1;
-/* Never read. */
-int dispbuf;
+int dispbuf; /* unused, but part of the layout */
 static GsOp gsOp0, gsOp1, gsOp2, gsOp3, gsOp4;
 
 /* Stores one GS qword, highest word first. */
@@ -35,66 +45,64 @@ static __inline__ void gsQwSet(int *p, int w, int z, int y, int x)
 	p[0] = x;
 }
 
-/* Builds in `op` the DMA/GIF packet of a textured SPRITE that copies `src`
-   onto `dst`, centred at (x, y) and scaled by `scale`: DMAtag + VIF DIRECT
-   7 qw, GIFtag PACKED NREG 6 (PRIM RGBAQ UV XYZ2 UV XYZ2), PRIM 0x116, colour
-   128x4, start and end UV/XYZ. `flags * 12` is the half-pixel offset in 1/16. */
-static void gsOpBuild(int dst, int src, GsOp *op, int x, int y, float scale, int flags)
+/* Builds in `op` a textured sprite that draws all of `tex` onto `fb`, `scale`
+ * times the size of `fb`, at (x, y) from its top-left corner. `offset` moves the
+ * vertices by 12/16 pixel (GS coordinates are in 1/16 pixel). */
+static void gsOpBuild(int tex, int fb, GsOp *op, int x, int y, float scale, int offset)
 {
-	int sw, sh;
-	int *p;
-	int px, py;
-	int cx, cy;
-	int dw, dh;
+	int width, height;
+	int left, top;
+	int gsX, gsY;
+	int uMax, vMax;
 	int w, h;
-	int ofs = flags * 12;
+	int ofs = offset * 12;
 
-	/* Centre in GS coordinate space (origin at 2048), then half the source to
-		   the left/top. */
-	w = fwGsGetBufWidth(src);
-	cx = x + 2048;
-	px = cx - (w >> 1);
-	h = fwGsGetBufHeight(src);
-	cy = y + 2048;
-	py = cy - (h >> 1);
-	sw = (int)(fwGsGetBufWidth(src) * scale);
-	sh = (int)(fwGsGetBufHeight(src) * scale);
+	/* The center of `fb` is at FW_GS_ORIGIN. */
+	w = fwGsGetBufWidth(fb);
+	gsX = x + FW_GS_ORIGIN;
+	left = gsX - (w >> 1);
+	h = fwGsGetBufHeight(fb);
+	gsY = y + FW_GS_ORIGIN;
+	top = gsY - (h >> 1);
+	width = (int)(fwGsGetBufWidth(fb) * scale);
+	height = (int)(fwGsGetBufHeight(fb) * scale);
 
-	p = (int *)op;
-	gsQwSet(p, 0x50000007, 0, 0, 0x60000007);
-	gsQwSet(p + 4, 0, 0x535310, 0x60000000, 0x8001);
-	gsQwSet(p + 8, 0, 0, 0, 278);
-	gsQwSet(p + 12, 128, 128, 128, 128);
-	gsQwSet(p + 16, 0, 0, 4, 4);
-	gsQwSet(p + 20, 0, 0, (py << 4) + ofs, (px << 4) + ofs);
-	dh = (fwGsGetBufHeight(dst) << 4) - 4;
-	dw = (fwGsGetBufWidth(dst) << 4) - 4;
-	gsQwSet(p + 24, 0, 0, dh, dw);
-	gsQwSet(p + 28, 0, 0, (py << 4) + (sh << 4) + ofs, (px << 4) + (sw << 4) + ofs);
+	gsQwSet(op->qw[0], PS2_VIF_SET_CODE(SPRITE_QWC, 0, PS2_VIF_DIRECT, 0), 0, 0,
+	    DMA_TAG_ID(PS2_DMATAG_RET) | SPRITE_QWC);
+	gsQwSet(op->qw[1], 0, SPRITE_REGS, (int)(SPRITE_GIFTAG >> 32), (int)SPRITE_GIFTAG);
+	gsQwSet(op->qw[2], 0, 0, 0, (int)SPRITE_PRIM);
+	gsQwSet(op->qw[3], 128, 128, 128, 128); /* RGBAQ: texture colors unchanged */
+	gsQwSet(op->qw[4], 0, 0, 4, 4);         /* UV: a quarter texel inside the edges */
+	gsQwSet(op->qw[5], 0, 0, (top << 4) + ofs, (left << 4) + ofs);
+	vMax = (fwGsGetBufHeight(tex) << 4) - 4;
+	uMax = (fwGsGetBufWidth(tex) << 4) - 4;
+	gsQwSet(op->qw[6], 0, 0, vMax, uMax);
+	gsQwSet(op->qw[7], 0, 0, (top << 4) + (height << 4) + ofs, (left << 4) + (width << 4) + ofs);
 }
 
-/* `op` is never read. */
-static void gsOpExec(int dst, int src, GsOp *op)
+/* Sets `fb` as draw target and `tex` as texture, then restores both. The packet
+ * `op` is never sent. */
+static void gsOpExec(int tex, int fb, GsOp *op)
 {
-	fwGsPushDrawEnv(src);
-	fwGsPushTexEnv(dst);
+	fwGsPushDrawEnv(fb);
+	fwGsPushTexEnv(tex);
 	fwGsPopDrawEnv();
 	fwGsPopTexEnv();
 }
 
-/* Same setter sequence as fwGsBufInit (fw.c), but the handles go to the
-   globals above and there are four modes. Buffer offsets are the sum of the
-   fwGsGetBufSize() of the previous buffers, recomputed each time. */
+/* Like fwGsBufInit (fw_gsenv.c), with the handles in the globals above and four
+ * modes. Each buffer starts where the previous ones end. */
 void GsBufInit(int mode)
 {
-	long long dthe = 0x6071243571603524LL;
+	long long dthe = FW_GS_DIMX; /* ignored by fwGsSetDthe */
 
 	switch (mode) {
 	case GSBUF_1024x768:
-		fbuf0 = fwGsSetBufEnv(0, 2, 1024, 768, 0, 50, 1);
-		fbuf1 = fwGsSetBufEnv(fwGsGetBufSize(fbuf0), 2, 1024, 768, 0, 50, 1);
-		tbuf0 = fwGsSetBufEnv(fwGsGetBufSize(fbuf0) + fwGsGetBufSize(fbuf1), 0, 512, 256, 0, 48, 1);
-		tbuf1 = fwGsSetBufEnv(0, 0, 1024, 768, 0, 50, 1);
+		fbuf0 = fwGsSetBufEnv(0, PS2_GS_PSMCT16, 1024, 768, FW_ZTEST_OFF, PS2_GS_PSMZ16, 1);
+		fbuf1 = fwGsSetBufEnv(fwGsGetBufSize(fbuf0), PS2_GS_PSMCT16, 1024, 768, FW_ZTEST_OFF, PS2_GS_PSMZ16, 1);
+		tbuf0 = fwGsSetBufEnv(fwGsGetBufSize(fbuf0) + fwGsGetBufSize(fbuf1), PS2_GS_PSMCT32, 512, 256,
+		    FW_ZTEST_OFF, PS2_GS_PSMZ32, 1);
+		tbuf1 = fwGsSetBufEnv(0, PS2_GS_PSMCT32, 1024, 768, FW_ZTEST_OFF, PS2_GS_PSMZ16, 1);
 		zbuf0 = -1;
 		zbuf1 = -1;
 		fwGsSetDthe(fbuf0, &dthe);
@@ -103,40 +111,44 @@ void GsBufInit(int mode)
 		fwGsSetVisibleBufEnv(fbuf1);
 		break;
 	case GSBUF_640x448:
-		fbuf0 = fwGsSetBufEnv(0, 0, 640, 448, 0, 50, 1);
-		fbuf1 = fwGsSetBufEnv(fwGsGetBufSize(fbuf0), 0, 640, 448, 0, 50, 1);
-		zbuf0 = fwGsSetBufEnv(fwGsGetBufSize(fbuf0) + fwGsGetBufSize(fbuf1), 2, 640, 448, 3, 58, 1);
-		zbuf1 = fwGsSetBufEnv(fwGsGetBufSize(fbuf0) + fwGsGetBufSize(fbuf1), 2, 640, 448, 0, 58, 1);
+		fbuf0 = fwGsSetBufEnv(0, PS2_GS_PSMCT32, 640, 448, FW_ZTEST_OFF, PS2_GS_PSMZ16, 1);
+		fbuf1 = fwGsSetBufEnv(fwGsGetBufSize(fbuf0), PS2_GS_PSMCT32, 640, 448, FW_ZTEST_OFF, PS2_GS_PSMZ16, 1);
+		zbuf0 = fwGsSetBufEnv(fwGsGetBufSize(fbuf0) + fwGsGetBufSize(fbuf1), PS2_GS_PSMCT16, 640, 448,
+		    PS2_GS_ZGREATER, PS2_GS_PSMZ16S, 1);
+		zbuf1 = fwGsSetBufEnv(fwGsGetBufSize(fbuf0) + fwGsGetBufSize(fbuf1), PS2_GS_PSMCT16, 640, 448,
+		    FW_ZTEST_OFF, PS2_GS_PSMZ16S, 1);
 		fwGsAttachZBuf(fbuf0, zbuf0);
 		fwGsAttachZBuf(fbuf1, zbuf0);
 		fwGsSetVisibleBufEnv(fbuf0);
 		fwGsSetVisibleBufEnv(fbuf1);
 		break;
 	case GSBUF_896x512:
-		fbuf0 = fwGsSetBufEnv(0, 0, 896, 512, 0, 50, 1);
-		fbuf1 = fwGsSetBufEnv(fwGsGetBufSize(fbuf0), 0, 896, 512, 0, 50, 1);
-		tbuf0 = fwGsSetBufEnv(fwGsGetBufSize(fbuf0) + fwGsGetBufSize(fbuf1), 0, 512, 256, 0, 48, 1);
-		tbuf1 = fwGsSetBufEnv(0, 0, 1024, 768, 0, 50, 1);
+		fbuf0 = fwGsSetBufEnv(0, PS2_GS_PSMCT32, 896, 512, FW_ZTEST_OFF, PS2_GS_PSMZ16, 1);
+		fbuf1 = fwGsSetBufEnv(fwGsGetBufSize(fbuf0), PS2_GS_PSMCT32, 896, 512, FW_ZTEST_OFF, PS2_GS_PSMZ16, 1);
+		tbuf0 = fwGsSetBufEnv(fwGsGetBufSize(fbuf0) + fwGsGetBufSize(fbuf1), PS2_GS_PSMCT32, 512, 256,
+		    FW_ZTEST_OFF, PS2_GS_PSMZ32, 1);
+		tbuf1 = fwGsSetBufEnv(0, PS2_GS_PSMCT32, 1024, 768, FW_ZTEST_OFF, PS2_GS_PSMZ16, 1);
 		zbuf0 = -1;
 		zbuf1 = -1;
 		fwGsSetDthe(fbuf0, &dthe);
 		fwGsSetDthe(fbuf1, &dthe);
 		fwGsSetVisibleBufEnv(fbuf0);
 		fwGsSetVisibleBufEnv(fbuf1);
-		fwGsSetCustomDispEnv(fbuf0, 0, 0, 896, 512, 64, 128, 2, 1);
-		fwGsSetCustomDispEnv(fbuf1, fwGsGetBufSize(fbuf0), 0, 896, 512, 64, 128, 2, 1);
+		fwGsSetCustomDispEnv(fbuf0, 0, PS2_GS_PSMCT32, 896, 512, 64, 128, 2, 1);
+		fwGsSetCustomDispEnv(fbuf1, fwGsGetBufSize(fbuf0), PS2_GS_PSMCT32, 896, 512, 64, 128, 2, 1);
 		break;
 	case GSBUF_640x224:
 	default:
-		fbuf0 = fwGsSetBufEnv(0, 0, 640, 224, 0, 48, 1);
-		fbuf1 = fwGsSetBufEnv(fwGsGetBufSize(fbuf0), 0, 640, 224, 0, 48, 1);
-		zbuf0 = fwGsSetBufEnv(fwGsGetBufSize(fbuf0) + fwGsGetBufSize(fbuf1), 2, 640, 224, 3, 58, 1);
+		fbuf0 = fwGsSetBufEnv(0, PS2_GS_PSMCT32, 640, 224, FW_ZTEST_OFF, PS2_GS_PSMZ32, 1);
+		fbuf1 = fwGsSetBufEnv(fwGsGetBufSize(fbuf0), PS2_GS_PSMCT32, 640, 224, FW_ZTEST_OFF, PS2_GS_PSMZ32, 1);
+		zbuf0 = fwGsSetBufEnv(fwGsGetBufSize(fbuf0) + fwGsGetBufSize(fbuf1), PS2_GS_PSMCT16, 640, 224,
+		    PS2_GS_ZGREATER, PS2_GS_PSMZ16S, 1);
 		zbuf1 = -1;
-		tbuf0 = fwGsSetBufEnv(fwGsGetBufSize(fbuf0) + fwGsGetBufSize(fbuf1) + fwGsGetBufSize(zbuf0), 2, 128,
-		    128, 0, 50, 1);
+		tbuf0 = fwGsSetBufEnv(fwGsGetBufSize(fbuf0) + fwGsGetBufSize(fbuf1) + fwGsGetBufSize(zbuf0),
+		    PS2_GS_PSMCT16, 128, 128, FW_ZTEST_OFF, PS2_GS_PSMZ16, 1);
 		tbuf1 = fwGsSetBufEnv(fwGsGetBufSize(fbuf0) + fwGsGetBufSize(fbuf1) + fwGsGetBufSize(zbuf0)
 		        + fwGsGetBufSize(tbuf0),
-		    0, 256, 192, 0, 48, 1);
+		    PS2_GS_PSMCT32, 256, 192, FW_ZTEST_OFF, PS2_GS_PSMZ32, 1);
 		fwGsAttachZBuf(fbuf0, zbuf0);
 		fwGsAttachZBuf(fbuf1, zbuf0);
 		fwGsSetVisibleBufEnv(fbuf0);
@@ -160,6 +172,8 @@ void DefocusInit(void)
 	gsOpBuild(tbuf1, tbuf0, &gsOp3, 0, 0, 1.0f, 0);
 }
 
+/* Defocus steps: `target` into tbuf0, `passes` round trips through tbuf1, then
+ * tbuf0 back onto `target`. */
 void DefocusExec(int target, int passes)
 {
 	int i;
@@ -177,6 +191,8 @@ void VisualWindowInit(void)
 	gsOpBuild(tbuf0, fbuf0, &gsOp4, 355, 230, 0.3f, 0);
 }
 
+/* Preview steps: `target` into tbuf0, then tbuf0 onto `target` at 0.3 scale, at
+ * (355, 230). */
 void VisualWindowExec(int target)
 {
 	gsOpExec(target, tbuf0, &gsOp0);

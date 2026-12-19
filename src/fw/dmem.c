@@ -13,17 +13,21 @@
 #include "lib/ps2dev_ext.h"
 #include "dmem.h"
 
+#define DMEM_PAGE_SIZE 4096
+#define DMEM_MAX_REGIONS 256
+
+/* An entry of the sorted region array: the area [start, end) ends at its DMemInfo. */
 struct DMemRegionEntry {
 	/* 0x00 */ int start;
 	/* 0x04 */ int end;
 	/* 0x08 */ struct DMemInfo *info;
-	/* 0x0C */ int pad_0C;
+	/* 0x0C */ int pad_0C; /* unused, but part of the layout */
 }; /* size = 0x10 */
 
 static pthread_mutex_t g_dmem_mutex;
 static int g_dmem_region_count;
 static int g_dmem_last_hit_index;
-static struct DMemRegionEntry g_dmem_regions[256];
+static struct DMemRegionEntry g_dmem_regions[DMEM_MAX_REGIONS];
 static int g_dmem_page_size;
 static int g_dmem_page_mask;
 static int g_dmem_page_shift;
@@ -33,10 +37,10 @@ int DMemInit(void)
 {
 	int n;
 
-	g_dmem_page_size = 4096;
-	g_dmem_page_mask = 4095;
+	g_dmem_page_size = DMEM_PAGE_SIZE;
+	g_dmem_page_mask = DMEM_PAGE_SIZE - 1;
 	g_dmem_page_shift = 0;
-	n = 4095;
+	n = DMEM_PAGE_SIZE - 1;
 	do {
 		g_dmem_page_shift = g_dmem_page_shift + (n & 1);
 		n = n >> 1;
@@ -66,7 +70,7 @@ int DMemFinish(void)
 
 /* Maps a region of `size` bytes from /dev/ps2mem, followed by its DMemInfo
  * descriptor and its physical address table (filled by the driver), and inserts
- * it in the sorted region array. Returns the page-aligned virtual address. */
+ * it in the sorted region array. Returns the page-aligned virtual address, or 0. */
 void *DMemAlloc(unsigned int size)
 {
 	struct DMemRegionEntry e;
@@ -80,20 +84,19 @@ void *DMemAlloc(unsigned int size)
 	int i;
 	int n;
 
-	if (g_dmem_region_count >= 256)
+	if (g_dmem_region_count >= DMEM_MAX_REGIONS)
 		return 0;
 	pthread_mutex_lock(&g_dmem_mutex);
 	fd = open("/dev/ps2mem", O_RDWR);
 	if (fd < 0) {
 		printf("Error A\n", fd);
-		/* NOTE: bug: returns with g_dmem_mutex still locked. */
-		return 0;
+		return 0; /* NOTE: bug: g_dmem_mutex stays locked */
 	}
 	printf("ps2mem fd %d\n", fd);
 	fcntl(fd, F_SETFD, FD_CLOEXEC);
 	pagenum = ((int)size >> g_dmem_page_shift) + 1;
 	printf("pagenum %d\n", pagenum);
-	real_size = size + pagenum * 4 + g_dmem_page_size + 68;
+	real_size = size + pagenum * sizeof(unsigned int) + g_dmem_page_size + sizeof(struct DMemInfo);
 	i = 0;
 	printf("real_size 0x%08x byte\n", real_size);
 	mem = mmap(0, real_size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
@@ -135,8 +138,9 @@ void *DMemAlloc(unsigned int size)
 	return (void *)mgr->virt_base;
 }
 
-/* Releases the region covering `addr`: removes it from the array, adjust the hit
- * cache, closes the fd and unmap. All under the global DMem mutex. */
+/* Releases the region covering `addr`: removes it from the array, adjusts the hit
+ * cache, closes the fd and unmaps the region. Returns 0, or -1 if no region covers
+ * `addr`. */
 int DMemFree(void *addr)
 {
 	int ret = 0;
@@ -154,7 +158,7 @@ int DMemFree(void *addr)
 		if (idx < count - 1)
 			memmove(&g_dmem_regions[idx], &g_dmem_regions[idx + 1],
 			    (count - idx - 1) * sizeof(g_dmem_regions[0]));
-		if (g_dmem_last_hit_index != idx)
+		if (g_dmem_last_hit_index != idx) /* redundant as written */
 			g_dmem_last_hit_index = idx;
 		else if (idx != 0)
 			g_dmem_last_hit_index = idx - 1;
@@ -196,25 +200,25 @@ unsigned int DMemGetPhysAddr(struct DMemInfo *info, unsigned int addr)
 	return page_base + ((unsigned int)off & info->page_mask);
 }
 
-/* How many 16-byte units are contiguous from `addr` to the end of its page.
- * Returns 1 if num_pages fit; else 0 with the address and physical address of
- * the next page, the units available and those still missing. */
-int DMemCheckContinuous(struct DMemInfo *info, struct DMemContRange *out, unsigned int addr, unsigned int num_pages)
+/* Whether `qwc` qwords from `addr` fit before the end of its page. Returns 1 if
+ * they do; else 0 with the address and physical address of the next page, the
+ * qwords that fit and those still missing. */
+int DMemCheckContinuous(struct DMemInfo *info, struct DMemContRange *out, unsigned int addr, unsigned int qwc)
 {
 	unsigned int off = addr & info->page_mask;
 	int avail = (info->page_size - (int)off) >> 4;
 
-	if ((int)num_pages <= avail) {
+	if ((int)qwc <= avail) {
 		out->next_addr = 0;
 		out->phys_addr = 0;
-		out->pages_ok = num_pages;
-		out->pages_short = 0;
+		out->qwc = qwc;
+		out->qwc_left = 0;
 		return 1;
 	}
 	out->next_addr = addr + avail * 16;
 	out->phys_addr = DMemGetPhysAddr(info, out->next_addr);
-	out->pages_ok = avail;
-	out->pages_short = num_pages - avail;
+	out->qwc = avail;
+	out->qwc_left = qwc - avail;
 	return 0;
 }
 
@@ -235,7 +239,6 @@ struct DMemInfo *DMemFindHitArea(int addr)
 	while (lo <= hi) {
 		int mid = (lo + hi) >> 1;
 		struct DMemRegionEntry *e = &g_dmem_regions[mid];
-
 		if (addr < e->start) {
 			hi = mid - 1;
 		} else if (addr < e->end) {
