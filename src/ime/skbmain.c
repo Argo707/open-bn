@@ -1,7 +1,6 @@
 /*
- * Software keyboard manager of the IME front end: owns six keyboard items
- * (the mode bar cells) and the current mode, index and lock state, and routes
- * pad and mouse input to skbcode (code keyboard) or skbcore (other layouts).
+ * Software keyboard manager of the IME front end: owns the six keyboards of the mode bar, the
+ * current one and the lock, and routes pad and mouse input to skbcode.c or skbcore.c.
  */
 
 #include "textim_debug.h"
@@ -15,6 +14,27 @@
 #include "skbhelp.h"
 #include "skbmain.h"
 
+/* The keyboards of the mode bar; QWERTY takes the place of ABC. */
+enum {
+	SKB_ITEM_HIRAGANA,
+	SKB_ITEM_KATAKANA,
+	SKB_ITEM_ABC,
+	SKB_ITEM_NUMBERS,
+	SKB_ITEM_SYMBOLS,
+	SKB_ITEM_QWERTY,
+	SKB_ITEM_COUNT
+};
+#define SKB_BAR_ENTRIES 5  /* the mode bar entries, SKB_ITEM_HIRAGANA .. SKB_ITEM_SYMBOLS */
+
+/* The key focused first on each keyboard; the others start on key 0. */
+#define HOME_KEY_KANA 21     /* hiragana and katakana */
+#define HOME_KEY_ABC 13
+#define HOME_KEY_NUMBERS 7   /* both numbers keyboards */
+#define HOME_KEY_QWERTY 31
+#define HOME_KEY_US 30
+#define HOME_KEY_FRENCH 16
+#define HOME_KEY_LATIN 29    /* UK, SPANISH .. CANADIAN_FRENCH */
+
 int skbmain_show_skb_flag;
 int skbmain_show_help_flag;
 int skbmain_show_help_pad_status;
@@ -22,17 +42,16 @@ int skbmain_show_help_mouse_status;
 int skbmain_modelock_flag;
 int skbmain_default_sel_keyboard;
 int skbmain_default_abcqwerty;
-static int g_modeParam;
-static int g_kbdCombiMode;    /* abc/qwerty toggle flag */
-static int g_modebarCur;
-static int g_curIndex;        /* -1 = none */
-static SkbKey g_skbItems[6];
+static int g_kbdCombi;  /* skbmain_setkbdcombi: 1 = the bar offers only ABC and numbers */
+static int g_qwerty;    /* QWERTY instead of ABC */
+static int g_barEntry;  /* selected mode bar entry */
+static int g_curItem;   /* shown keyboard, -1 = none */
+static SkbKey g_items[SKB_ITEM_COUNT];
 
-/* The keyboard message (type 4) last sent by skbmain_sync. */
-static TextIM_ReturnMessage_t g_execState;
+/* The TEXTIM_RET_SKBRECT message last sent by skbmain_sync. */
+static TextIM_ReturnMessage_t g_rectMsg;
 
-/* Shift-JIS code ranges {first, last} of the "code" keyboard (type 3),
-   terminated by {0, 0}. */
+/* Shift-JIS code ranges {first, last} of the code keyboard, terminated by {0, 0}. */
 static SkbCodeRange g_skbCodeRanges[47] = {
 	{ 0x8140, 0x81ff },
 	{ 0x8240, 0x82ff },
@@ -83,15 +102,14 @@ static SkbCodeRange g_skbCodeRanges[47] = {
 	{ 0, 0 },
 };
 
-/* Files of the 18 keyboards, with the input mode (stored in SkbKey::res)
-   and the group. */
+/* A keyboard file, with its input mode (SkbKey::inputMode) and its group. */
 typedef struct {
 	const char *file;
-	int res;
-	int group;
+	int inputMode;
+	int group;  /* unused, but part of the layout */
 } SkbKeyFile;
 
-static SkbKeyFile g_skbKeyFiles[18] = {
+static SkbKeyFile g_skbKeyFiles[SKB_LAYOUT_COUNT] = {
 	{ "jp/aiuHira.bin", 0, 0 },
 	{ "jp/aiuKana.bin", 1, 1 },
 	{ "jp/abc.bin", 2, 2 },
@@ -112,15 +130,21 @@ static SkbKeyFile g_skbKeyFiles[18] = {
 	{ "other/idiomChr.bin", 2, 5 },
 };
 
-/* Tables of skbmain_create; g_someTable has the five entries skbbar_set_modedata reads. */
-static const int g_someTable[5] = { 0, 1, 2, 7, 3 };
-static const signed char g_kIndices[6] = { 0, 1, 2, 4, 3, 5 };
+/* Icon of each mode bar entry, and keyboard of each item. */
+static const int g_barIcons[SKB_BAR_ENTRIES] = { 0, 1, 2, 7, 3 };
+static const signed char g_itemLayouts[SKB_ITEM_COUNT] = {
+	SKB_LAYOUT_HIRAGANA,
+	SKB_LAYOUT_KATAKANA,
+	SKB_LAYOUT_ABC,
+	SKB_LAYOUT_NUMBERS,
+	SKB_LAYOUT_SYMBOLS,
+	SKB_LAYOUT_QWERTY,
+};
 
 static const char g_skbKeyDir[] = "/opt0/bn/data/skb/key/";
 
-/* Loads the resource of keyboard `type` into the item (clearing it but keeping
-   the resource buffer) and sets the initial focused key from the layout type. */
-static int skbmain_load_item(SkbKey *it, int type)
+/* Loads keyboard `layout` into an item and focuses its home key. */
+static int skbmain_load_item(SkbKey *it, int layout)
 {
 	char buf[432];
 	char *path;
@@ -132,20 +156,20 @@ static int skbmain_load_item(SkbKey *it, int type)
 	it->resource = keep;
 	path = buf;
 	memcpy(path, g_skbKeyDir, sizeof(g_skbKeyDir));
-	strcat(path, g_skbKeyFiles[type].file);
-	if (type == SKB_LAYOUT_SYMBOLS)
+	strcat(path, g_skbKeyFiles[layout].file);
+	if (layout == SKB_LAYOUT_SYMBOLS)
 		ok = skbcode_loadresource(it, path, SKB_LAYOUT_SYMBOLS, g_skbCodeRanges);
 	else
-		ok = skbcore_loadresource(it, path, type);
+		ok = skbcore_loadresource(it, path, layout);
 	if (!ok)
 		return 0;
 	switch (it->layout) {
 	case SKB_LAYOUT_HIRAGANA:
 	case SKB_LAYOUT_KATAKANA:
-		it->cur = 21;
+		it->cur = HOME_KEY_KANA;
 		break;
 	case SKB_LAYOUT_ABC:
-		it->cur = 13;
+		it->cur = HOME_KEY_ABC;
 		break;
 	case SKB_LAYOUT_SYMBOLS:
 	case SKB_LAYOUT_SIGNS:
@@ -154,16 +178,16 @@ static int skbmain_load_item(SkbKey *it, int type)
 		break;
 	case SKB_LAYOUT_NUMBERS:
 	case SKB_LAYOUT_NUMBERS_INTL:
-		it->cur = 7;
+		it->cur = HOME_KEY_NUMBERS;
 		break;
 	case SKB_LAYOUT_QWERTY:
-		it->cur = 31;
+		it->cur = HOME_KEY_QWERTY;
 		break;
 	case SKB_LAYOUT_US:
-		it->cur = 30;
+		it->cur = HOME_KEY_US;
 		break;
 	case SKB_LAYOUT_FRENCH:
-		it->cur = 16;
+		it->cur = HOME_KEY_FRENCH;
 		break;
 	case SKB_LAYOUT_UK:
 	case SKB_LAYOUT_SPANISH:
@@ -172,33 +196,33 @@ static int skbmain_load_item(SkbKey *it, int type)
 	case SKB_LAYOUT_DUTCH:
 	case SKB_LAYOUT_PORTUGUESE:
 	case SKB_LAYOUT_CANADIAN_FRENCH:
-		it->cur = 29;
+		it->cur = HOME_KEY_LATIN;
 		break;
 	}
-	it->res = g_skbKeyFiles[type].res;
+	it->inputMode = g_skbKeyFiles[layout].inputMode;
 	return 1;
 }
 
-/* Sets the initial focused key (cur) from the layout type. */
-static inline void classify_row(SkbKey *p)
+/* Focuses the home key of the keyboard; the code and signs keyboards keep their focus. */
+static __inline__ void skbmain_reset_focus(SkbKey *p)
 {
-	int type = p->layout;
+	int layout = p->layout;
 	int v;
 
-	if (type == SKB_LAYOUT_SYMBOLS)
+	if (layout == SKB_LAYOUT_SYMBOLS)
 		return;
-	if (type == SKB_LAYOUT_SIGNS)
+	if (layout == SKB_LAYOUT_SIGNS)
 		return;
-	if ((unsigned)type >= SKB_LAYOUT_COUNT)
+	if ((unsigned)layout >= SKB_LAYOUT_COUNT)
 		return;
 
-	switch (type) {
+	switch (layout) {
 	case SKB_LAYOUT_HIRAGANA:
 	case SKB_LAYOUT_KATAKANA:
-		v = 21;
+		v = HOME_KEY_KANA;
 		break;
 	case SKB_LAYOUT_ABC:
-		v = 13;
+		v = HOME_KEY_ABC;
 		break;
 	case SKB_LAYOUT_SYMBOLS:  /* redundant as written */
 	case SKB_LAYOUT_SIGNS:  /* redundant as written */
@@ -207,26 +231,26 @@ static inline void classify_row(SkbKey *p)
 		return;
 	case SKB_LAYOUT_NUMBERS:
 	case SKB_LAYOUT_NUMBERS_INTL:
-		v = 7;
+		v = HOME_KEY_NUMBERS;
 		break;
 	case SKB_LAYOUT_QWERTY:
-		v = 31;
+		v = HOME_KEY_QWERTY;
 		break;
 	case SKB_LAYOUT_US:
-		v = 30;
+		v = HOME_KEY_US;
 		break;
 	case SKB_LAYOUT_FRENCH:
-		v = 16;
+		v = HOME_KEY_FRENCH;
 		break;
-	default: /* 7,9,10,11,12,13,14 */
-		v = 29;
+	default:
+		v = HOME_KEY_LATIN;
 		break;
 	}
 	p->cur = v;
 }
 
-/* Centre of the focused key of the item. */
-static inline void compute_item_center(SkbKey *p, int *cx, int *cy)
+/* Center of the focused key of the item. */
+static __inline__ void skbmain_focus_center(SkbKey *p, int *cx, int *cy)
 {
 	SkbRow *row = p->rows + (unsigned)p->cur;
 	int idx = row->rectIndex;
@@ -238,7 +262,7 @@ static inline void compute_item_center(SkbKey *p, int *cx, int *cy)
 }
 
 /* Moves the item focus to the key nearest to (cx, cy). */
-static inline void notify_item_rect(SkbKey *p, int cx, int cy)
+static __inline__ void skbmain_search_focus(SkbKey *p, int cx, int cy)
 {
 	if (p->layout == SKB_LAYOUT_SYMBOLS)
 		skbcode_searchfocus(p, cx, cy);
@@ -246,68 +270,68 @@ static inline void notify_item_rect(SkbKey *p, int cx, int cy)
 		skbcore_searchfocus(p, cx, cy);
 }
 
-/* Passes a mouse update to the item (skbcode or skbcore by layout). */
-static inline int notify_item_state(SkbKey *p, TextIMMouse *m, int ret)
+/* Passes the mouse to the item. */
+static __inline__ int skbmain_update_mouse(SkbKey *p, TextIMMouse *m, int used)
 {
 	if (p->layout == SKB_LAYOUT_SYMBOLS)
-		return skbcode_updatemouse(p, m, ret);
-	return skbcore_updatemouse(p, m, ret);
+		return skbcode_updatemouse(p, m, used);
+	return skbcore_updatemouse(p, m, used);
 }
 
-static inline void classify_item(SkbKey *tab, unsigned i)
+static __inline__ void skbmain_reset_item_focus(SkbKey *tab, unsigned i)
 {
 	SkbKey *p = &tab[i];
 
-	classify_row(p);
+	skbmain_reset_focus(p);
 }
 
-/* Reports the visibility, position and size of item idx when they change. */
+/* Reports the visibility, position and size of item idx to the host when they change. */
 static __inline__ void skbmain_sync(int idx)
 {
-	SkbKey *item = &g_skbItems[idx];
+	SkbKey *item = &g_items[idx];
 	int changed = 0;
 
-	if (g_execState.u.value != skbmain_show_skb_flag) {
-		g_execState.u.value = skbmain_show_skb_flag;
+	if (g_rectMsg.u.value != skbmain_show_skb_flag) {
+		g_rectMsg.u.value = skbmain_show_skb_flag;
 		changed = 1;
 	}
-	if (g_execState.rect[0] != item->x) {
-		g_execState.rect[0] = item->x;
+	if (g_rectMsg.rect[0] != item->x) {
+		g_rectMsg.rect[0] = item->x;
 		changed = 1;
 	}
-	if (g_execState.rect[1] != item->y) {
-		g_execState.rect[1] = item->y;
+	if (g_rectMsg.rect[1] != item->y) {
+		g_rectMsg.rect[1] = item->y;
 		changed = 1;
 	}
-	if (g_execState.rect[2] != item->width) {
-		g_execState.rect[2] = item->width;
+	if (g_rectMsg.rect[2] != item->width) {
+		g_rectMsg.rect[2] = item->width;
 		changed = 1;
 	}
-	if (g_execState.rect[3] != item->height) {
-		g_execState.rect[3] = item->height;
+	if (g_rectMsg.rect[3] != item->height) {
+		g_rectMsg.rect[3] = item->height;
 		changed = 1;
 	}
 	if (changed)
-		textim_SendBackMessage(&g_execState);
+		textim_SendBackMessage(&g_rectMsg);
 }
 
 int skbmain_create(void)
 {
 	unsigned int i;
 
-	for (i = 0; i < 6; i++) {
-		if (!skbmain_load_item(&g_skbItems[i], g_kIndices[i]))
+	for (i = 0; i < SKB_ITEM_COUNT; i++) {
+		if (!skbmain_load_item(&g_items[i], g_itemLayouts[i]))
 			return 0;
-		g_skbItems[i].alpha[0] = 96;
-		g_skbItems[i].alpha[1] = 96;
-		g_skbItems[i].alpha[2] = 255;
-		g_skbItems[i].alpha[3] = 255;
+		g_items[i].alpha[0] = 96;
+		g_items[i].alpha[1] = 96;
+		g_items[i].alpha[2] = 255;
+		g_items[i].alpha[3] = 255;
 	}
-	skbbar_set_modedata((int *)g_someTable, 5);
-	g_curIndex = -1;
-	skbmain_modebar_select(0);
-	g_kbdCombiMode = 0;
-	skbmain_default_sel_keyboard = 0;
+	skbbar_set_modedata((int *)g_barIcons, SKB_BAR_ENTRIES);
+	g_curItem = -1;
+	skbmain_modebar_select(SKB_ITEM_HIRAGANA);
+	g_qwerty = 0;
+	skbmain_default_sel_keyboard = SKB_ITEM_HIRAGANA;
 	skbmain_default_abcqwerty = 0;
 	skbmain_show_help_flag = 0;
 	skbmain_show_skb_flag = 0;
@@ -316,7 +340,7 @@ int skbmain_create(void)
 
 void skbmain_open(void)
 {
-	SkbKey *item = &g_skbItems[g_curIndex];
+	SkbKey *item = &g_items[g_curItem];
 
 	skbmain_show_skb_flag = 1;
 	skbmain_show_help_flag = 0;
@@ -327,10 +351,10 @@ void skbmain_open(void)
 	else
 		skbcore_updatemouse(item, 0, 0);
 
-	if (g_curIndex >= 0) {
+	if (g_curItem >= 0) {
 		int cx, cy;
-		compute_item_center(item, &cx, &cy);
-		notify_item_rect(item, cx, cy);
+		skbmain_focus_center(item, &cx, &cy);
+		skbmain_search_focus(item, cx, cy);
 	}
 }
 
@@ -340,57 +364,57 @@ int skbmain_setkbdcombi(int mode)
 
 	if (mode >= 0) {
 		if (mode == 1) {
-			g_modeParam = mode;
-			skbmain_default_sel_keyboard = 2;
-			skbmain_modebar_select(2);
+			g_kbdCombi = mode;
+			skbmain_default_sel_keyboard = SKB_ITEM_ABC;
+			skbmain_modebar_select(SKB_ITEM_ABC);
 		} else {
-			g_modeParam = mode;
-			skbmain_default_sel_keyboard = 0;
-			skbmain_modebar_select(0);
+			g_kbdCombi = mode;
+			skbmain_default_sel_keyboard = SKB_ITEM_HIRAGANA;
+			skbmain_modebar_select(SKB_ITEM_HIRAGANA);
 		}
-		for (i = 0; i < 6; i++)
-			classify_item(g_skbItems, i);
+		for (i = 0; i < SKB_ITEM_COUNT; i++)
+			skbmain_reset_item_focus(g_items, i);
 	}
-	return g_modeParam;
+	return g_kbdCombi;
 }
 
 void skbmain_modebar_select(int index)
 {
-	SkbKey *item = &g_skbItems[g_curIndex];
+	SkbKey *item = &g_items[g_curItem];
 	int cx, cy;
 
-	if (g_curIndex >= 0)
-		compute_item_center(item, &cx, &cy);
+	if (g_curItem >= 0)
+		skbmain_focus_center(item, &cx, &cy);
 	else
 		cx = cy = -1;
 
 	fepmain_clearpreedit();
 
-	if (g_modeParam == 1) {
-		if (index <= 0 || index == 4)
-			index = 2;
+	if (g_kbdCombi == 1) {
+		if (index <= SKB_ITEM_HIRAGANA || index == SKB_ITEM_SYMBOLS)
+			index = SKB_ITEM_ABC;
 	}
-	g_modebarCur = index;
-	g_curIndex = index;
-	if (g_kbdCombiMode != 0 && index == 2)
-		g_curIndex = 5;
+	g_barEntry = index;
+	g_curItem = index;
+	if (g_qwerty != 0 && index == SKB_ITEM_ABC)
+		g_curItem = SKB_ITEM_QWERTY;
 
-	skbbar_select_modedata(g_modebarCur);
+	skbbar_select_modedata(g_barEntry);
 
-	item = &g_skbItems[g_curIndex];
+	item = &g_items[g_curItem];
 	skbcore_select(item);
 
 	if (cx >= 0)
-		notify_item_rect(item, cx, cy);
+		skbmain_search_focus(item, cx, cy);
 
-	notify_item_state(item, 0, 0);
+	skbmain_update_mouse(item, 0, 0);
 }
 
 void skbmain_exec(void)
 {
-	SkbKey *item = &g_skbItems[g_curIndex];
+	SkbKey *item = &g_items[g_curItem];
 
-	skbmain_sync(g_curIndex);
+	skbmain_sync(g_curItem);
 
 	if (!textim_SkbCheckShown())
 		return;
@@ -414,11 +438,11 @@ int skbmain_init(void)
 	skbmain_modelock_flag = 0;
 	skbmain_show_help_flag = 0;
 	skbmain_show_skb_flag = 0;
-	g_execState.type = TEXTIM_RET_SKBRECT;
-	g_execState.u.value = 0;
+	g_rectMsg.type = TEXTIM_RET_SKBRECT;
+	g_rectMsg.u.value = 0;
 	inhibitChar = 0;
 	enableChar = 0;
-	g_modeParam = 0;
+	g_kbdCombi = 0;
 	skbmain_default_sel_keyboard = 0;
 	skbmain_default_abcqwerty = 0;
 	skbhelp_init();
@@ -448,8 +472,8 @@ void skbmain_close(void)
 void skbmain_reset_cursorpos(void)
 {
 	unsigned i;
-	for (i = 0; i < 6; i++)
-		classify_row(&g_skbItems[i]);
+	for (i = 0; i < SKB_ITEM_COUNT; i++)
+		skbmain_reset_focus(&g_items[i]);
 }
 
 void skbmain_delete(void)
@@ -457,8 +481,8 @@ void skbmain_delete(void)
 
 void skbmain_delete_noreuse(void)
 {
-	SkbKey *p = g_skbItems;
-	SkbKey *end = g_skbItems + 6;
+	SkbKey *p = g_items;
+	SkbKey *end = g_items + SKB_ITEM_COUNT;
 	do {
 		skbcore_deleteresource_noreuse(p);
 		p++;
@@ -490,33 +514,33 @@ int skbmain_checkshownhelp(void)
 
 int skbmain_checkpressr1(void)
 {
-	SkbKey *p = &g_skbItems[g_curIndex];
+	SkbKey *p = &g_items[g_curItem];
 
-	if (!p)
+	if (!p)  /* redundant as written */
 		return 0;
 	if (!skbmain_show_skb_flag)
 		return 0;
 	return skbcore_checkpressr1(p);
 }
 
-void skbmain_move(int x, int y, int flag)
+void skbmain_move(int x, int y, int clamp)
 {
-	SkbKey *p = g_skbItems;
-	SkbKey *end = g_skbItems + 6;
+	SkbKey *p = g_items;
+	SkbKey *end = g_items + SKB_ITEM_COUNT;
 	do {
-		skbcore_move(p, x, y, flag);
+		skbcore_move(p, x, y, clamp);
 		p++;
 	} while (p < end);
 }
 
 void skbmain_modebar_next(void)
 {
-	int next = g_modebarCur + 1;
+	int next = g_barEntry + 1;
 	if (skbmain_modelock_flag == 0) {
 		int arg;
 		textimsub_sound(TEXTIM_SE_MODE);
 		arg = next;
-		if ((unsigned)next >= 5)
+		if ((unsigned)next >= SKB_BAR_ENTRIES)
 			arg = 0;
 		skbmain_modebar_select(arg);
 	}
@@ -524,35 +548,34 @@ void skbmain_modebar_next(void)
 
 void skbmain_modebar_getmode(int *keyboard, int *qwerty)
 {
-	*keyboard = g_modebarCur;
-	*qwerty = g_kbdCombiMode;
+	*keyboard = g_barEntry;
+	*qwerty = g_qwerty;
 }
 
 void skbmain_abcqwerty(void)
 {
 	if (skbmain_modelock_flag)
 		return;
-	g_kbdCombiMode = (g_kbdCombiMode == 0);
-	if (g_kbdCombiMode != 0) {
+	g_qwerty = (g_qwerty == 0);
+	if (g_qwerty != 0) {  /* redundant as written */
 		textimsub_sound(TEXTIM_SE_MODE);
 	} else {
 		textimsub_sound(TEXTIM_SE_MODE);
 	}
-	skbmain_modebar_select(g_modebarCur);
+	skbmain_modebar_select(g_barEntry);
 }
 
 void skbmain_abcqwerty_2s(int qwerty)
 {
 	if (qwerty >= 0)
-		g_kbdCombiMode = qwerty;
+		g_qwerty = qwerty;
 }
 
-/* Routes pad input to skbcode_updatepad or skbcore_updatepad; in mode bar
- * mode handles fepmain_lockmode / fepmain_clearpreedit + fepbar_select_next,
- * or modebar_select + open. */
+/* Routes pad input to the shown keyboard, or closes the help panel on cross. With the keyboard
+ * hidden, select switches the input mode, circle opens the default keyboard and cross sends Escape. */
 void skbmain_input_pad(int cur, int press, int repeat, int release, int rep1, int rep2)
 {
-	SkbKey *item = &g_skbItems[g_curIndex];
+	SkbKey *item = &g_items[g_curItem];
 
 	if (!textim_SkbCheckShown())
 		return;
@@ -580,7 +603,7 @@ void skbmain_input_pad(int cur, int press, int repeat, int release, int rep1, in
 	} else if (press & TEXTIM_PAD_CIRCLE) {
 		fepmain_clearpreedit();
 		if (skbmain_default_abcqwerty >= 0)
-			g_kbdCombiMode = skbmain_default_abcqwerty;
+			g_qwerty = skbmain_default_abcqwerty;
 		skbmain_modebar_select(skbmain_default_sel_keyboard);
 		skbmain_open();
 	} else if (press & TEXTIM_PAD_CROSS) {
@@ -589,27 +612,26 @@ void skbmain_input_pad(int cur, int press, int repeat, int release, int rep1, in
 	}
 }
 
-/* Routes mouse input to skbbar_updatemouse, then to the item updatemouse
- * (or, with the help panel shown, closes it on a click); returns used unchanged
- * if the keyboard is not shown. */
+/* Routes mouse input to the mode bar and the shown keyboard, or closes the help panel on a click.
+ * Returns `used`, set when the event was taken. */
 int skbmain_input_mouse(TextIMMouse *m, int used)
 {
-	SkbKey *item = &g_skbItems[g_curIndex];
+	SkbKey *item = &g_items[g_curItem];
 	int ret = used;
 
 	if (textim_SkbCheckShown()) {
 		ret = skbbar_updatemouse(m, used);
 		if (skbmain_show_skb_flag) {
 			if (skbmain_show_help_flag) {
-				if (m->button == 0 && skbmain_show_help_mouse_status == 0)
+				if (m->button == TEXTIM_MOUSE_DOWN && skbmain_show_help_mouse_status == 0)
 					skbmain_show_help_mouse_status = 1;
-				if (m->button == 1 && skbmain_show_help_mouse_status == 1) {
+				if (m->button == TEXTIM_MOUSE_UP && skbmain_show_help_mouse_status == 1) {
 					skbmain_show_help_flag = 0;
 					skbmain_show_help_mouse_status = 0;
 					skbcore_init_special_key(item, 1);
 				}
 			} else {
-				ret = notify_item_state(item, m, ret);
+				ret = skbmain_update_mouse(item, m, ret);
 			}
 		}
 	}
@@ -618,18 +640,18 @@ int skbmain_input_mouse(TextIMMouse *m, int used)
 
 unsigned char skbmain_getinputmode(void)
 {
-	SkbKey *p = &g_skbItems[g_curIndex];
+	SkbKey *p = &g_items[g_curItem];
 
-	return p->res | ((p->mode & 4) ? 0x80 : 0);
+	return p->inputMode | ((p->mode & SKB_MODE_KANA) ? SKB_INPUTMODE_KANA : 0);
 }
 
-void skbmain_skbchangealpha(int index, int alpha)
+void skbmain_skbchangealpha(int layer, int alpha)
 {
 	int alpha8 = alpha & 0xff;
-	SkbKey *p = g_skbItems;
-	SkbKey *end = g_skbItems + 6;
+	SkbKey *p = g_items;
+	SkbKey *end = g_items + SKB_ITEM_COUNT;
 	do {
-		skbcore_changealpha(p, index, alpha8);
+		skbcore_changealpha(p, layer, alpha8);
 		p++;
 	} while (p < end);
 }

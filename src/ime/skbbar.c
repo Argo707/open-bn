@@ -1,6 +1,6 @@
 /*
- * Software keyboard mode bar: a row of 26x26 mode keys that can be clicked
- * or dragged; position and margins are mirrored to msg_modebar.
+ * Software keyboard mode bar: a row of keys, one per keyboard, that can be clicked or dragged; its
+ * position and size are reported to the host in msg_modebar.
  */
 
 #include "textim_debug.h"
@@ -14,27 +14,28 @@
 #include "skbmain.h"
 #include "skbbar.h"
 
-static int g_posX;               /* current position */
+#define BAR_KEY_SIZE 26   /* pixels */
+#define BAR_ICON_SIZE 16
+
+static int g_posX;
 static int g_posY;
-static int g_clampMarginX;         /* clamp margins */
-static int g_clampMarginY;
-static int g_lastPosX;               /* key pressed with the mouse, -1 = none */
-static int g_lastPosY;                /* key under the mouse, -1 = none */
-static int g_zoneState;                /* drag state: 0 idle, 1 pressed, 2 dragging */
-static int g_dragBaseX;                  /* bar position when the drag started */
+static int g_width;       /* of the whole bar */
+static int g_height;
+static int g_pressedKey;  /* key pressed with the mouse, -1 = none */
+static int g_hoverKey;    /* key under the mouse, -1 = none */
+static int g_dragState;   /* TEXTIM_DRAG_* */
+static int g_dragBaseX;   /* bar position when the drag started */
 static int g_dragBaseY;
-static int g_dragMouseX;                   /* mouse position when the drag started */
+static int g_dragMouseX;  /* mouse position when the drag started */
 static int g_dragMouseY;
-static int g_selIndex;                  /* selected entry */
-static int g_entryCount;                 /* number of mode entries */
+static int g_selEntry;
+static int g_entryCount;
 
-/* mode data, copied in by skbbar_set_modedata */
-static int g_modeDataBuf[16];
+/* Icon of each entry (g_uvModeIcon), set by skbbar_set_modedata. */
+static int g_entryIcons[16];
 
-
-/* UVs of the bar keys (left, middle, right, single), normal and selected,
- * in the two graphic sets chosen by fepmain_getsoftkbdfixinput, then the
- * 8 mode icons. */
+/* Texture rectangles of the bar keys (left, middle, right, single), normal and selected, in the two
+ * graphic sets chosen by the fixed input of the FEP, then the 8 mode icons. */
 static const TexUv g_uvKeyA[3] = {
 	{ 8, 1672, 408, 408 },
 	{ 8, 2088, 408, 408 },
@@ -71,7 +72,7 @@ static const TexUv g_uvModeIcon[8] = {
 static void skbbar_draw(SkbKey *owner);
 static __inline__ void skbbar_sync(void);
 
-/* Sends msg_modebar back when the shown state, position or margins changed. */
+/* Sends msg_modebar back when the shown state, position or size changed. */
 static __inline__ void skbbar_sync(void)
 {
 	int dirty = 0;
@@ -90,12 +91,12 @@ static __inline__ void skbbar_sync(void)
 		msg_modebar.rect[1] = g_posY;
 		dirty = 1;
 	}
-	if (msg_modebar.rect[2] != g_clampMarginX) {
-		msg_modebar.rect[2] = g_clampMarginX;
+	if (msg_modebar.rect[2] != g_width) {
+		msg_modebar.rect[2] = g_width;
 		dirty = 1;
 	}
-	if (msg_modebar.rect[3] != g_clampMarginY) {
-		msg_modebar.rect[3] = g_clampMarginY;
+	if (msg_modebar.rect[3] != g_height) {
+		msg_modebar.rect[3] = g_height;
 		dirty = 1;
 	}
 	if (dirty)
@@ -112,12 +113,12 @@ static void skbbar_draw(SkbKey *owner)
 	int n;
 	int base;
 	int i;
-	int uvIndex;    /* UV table index: key piece first, then mode icon */
+	int uvIndex;  /* key piece first, then mode icon */
 	unsigned int color;
-	int ofs;        /* inset of the 16x16 icon in the 26x26 key */
+	int ofs;      /* inset of the icon in the key */
 
 	fepmain_getsoftkbdfixinput(&fixA, &fixB);
-	textimsub_tex_use(fixA ? 5 : 1);
+	textimsub_tex_use(fixA ? TEXTIM_TEX_SKB_MODEBAR : TEXTIM_TEX_SKB_BUTTON);
 	n = skbmain_modelock_flag ? 1 : g_entryCount;
 	base = 0;
 	if (skbmain_setkbdcombi(-1) == 1) {
@@ -127,7 +128,7 @@ static void skbbar_draw(SkbKey *owner)
 
 	for (i = 0; i < n; i++) {
 		if (n == 1)
-			uvIndex = 3;
+			uvIndex = 3;  /* NOTE: bug: past the end of g_uvKeyA and g_uvKeyB, which have no single key */
 		else if (i <= 0)
 			uvIndex = 0;
 		else if (i >= n - 1)
@@ -135,11 +136,11 @@ static void skbbar_draw(SkbKey *owner)
 		else
 			uvIndex = 1;
 		color = (owner->alpha[1] << 24) | 0x808080;
-		spr.x = i * 26;
+		spr.x = i * BAR_KEY_SIZE;
 		spr.y = 0;
-		spr.w = 26;
-		spr.h = 26;
-		if (g_selIndex == i + base || g_lastPosY == i + base || g_lastPosX == i + base) {
+		spr.w = BAR_KEY_SIZE;
+		spr.h = BAR_KEY_SIZE;
+		if (g_selEntry == i + base || g_hoverKey == i + base || g_pressedKey == i + base) {
 			if (fixA)
 				textimsub_tex_opt(color, g_posX, g_posY, &spr, &g_uvKeySelB[uvIndex]);
 			else
@@ -154,107 +155,106 @@ static void skbbar_draw(SkbKey *owner)
 
 	if (n <= 0)
 		return;
-	textimsub_tex_use(2);
-	ofs = (26 - 16) / 2;
+	textimsub_tex_use(TEXTIM_TEX_SKB_KEY);
+	ofs = (BAR_KEY_SIZE - BAR_ICON_SIZE) / 2;
 	for (i = 0; i < n; i++) {
 		color = 0xc0808080;
-		spr.x = i * 26 + ofs;
+		spr.x = i * BAR_KEY_SIZE + ofs;
 		spr.y = ofs;
-		spr.w = 16;
-		spr.h = 16;
+		spr.w = BAR_ICON_SIZE;
+		spr.h = BAR_ICON_SIZE;
 		if (skbmain_modelock_flag) {
-			uvIndex = g_modeDataBuf[g_selIndex];
+			uvIndex = g_entryIcons[g_selEntry];
 		} else {
-			if (g_selIndex == i + base || g_lastPosY == i + base || g_lastPosX == i + base)
+			if (g_selEntry == i + base || g_hoverKey == i + base || g_pressedKey == i + base)
 				color = (owner->alpha[2] << 24) | 0xff9090;
-			uvIndex = g_modeDataBuf[i + base];
+			uvIndex = g_entryIcons[i + base];
 		}
 		textimsub_tex_opt(color, g_posX, g_posY, &spr, &g_uvModeIcon[uvIndex]);
 	}
 }
 
-/* Handles the mouse over the bar: dragging past TextIM_arg.dragThreshold
- * moves the bar, otherwise hit-tests the 26x26 keys. Returns ret, set
- * to 1 when a key is under the mouse. */
-int skbbar_updatemouse(TextIMMouse *m, int ret)
+/* Mouse input: drags the bar, or selects the entry of a key clicked. Returns `used`, set when a key
+ * is under the mouse. */
+int skbbar_updatemouse(TextIMMouse *m, int used)
 {
 	TexSprite r;
 	int button;
 
-	g_lastPosY = -1;
+	g_hoverKey = -1;
 
 	if (!textim_SkbCheckShown() || !skbmain_checkshown()) {
-		g_lastPosX = -1;
-		return ret;
+		g_pressedKey = -1;
+		return used;
 	}
 	if (skbmain_show_help_flag) {
-		g_lastPosX = -1;
-		return ret;
+		g_pressedKey = -1;
+		return used;
 	}
 
-	if (g_zoneState > 0) {
-		if (!(TextIM_arg.flags & 2)) {
-			g_zoneState = 0;
+	if (g_dragState > TEXTIM_DRAG_NONE) {
+		if (!(TextIM_arg.flags & TEXTIM_FLAG_DRAG_BAR)) {
+			g_dragState = TEXTIM_DRAG_NONE;
 		} else {
-			int thr = TextIM_arg.dragThreshold;
+			int threshold = TextIM_arg.dragThreshold;
 			int dx = skb_mouse_pos.x - g_dragMouseX;
 			int dy;
 
-			if (dx * dx > thr * thr)
-				g_zoneState = 2;
+			if (dx * dx > threshold * threshold)
+				g_dragState = TEXTIM_DRAG_MOVING;
 
 			dy = skb_mouse_pos.y - g_dragMouseY;
-			if (dy * dy > thr * thr)
-				g_zoneState = 2;
+			if (dy * dy > threshold * threshold)
+				g_dragState = TEXTIM_DRAG_MOVING;
 
-			if (g_zoneState >= 2)
+			if (g_dragState >= TEXTIM_DRAG_MOVING)
 				bar_move(g_dragBaseX + dx, g_dragBaseY + dy, 0);
 		}
 	}
 
-	if (ret == 0) {
+	if (used == 0) {
 		int i;
 		int xo;
 
-		for (i = 0, xo = 0; i < g_entryCount; xo += 26, i++) {
+		for (i = 0, xo = 0; i < g_entryCount; xo += BAR_KEY_SIZE, i++) {
 			r.x = xo;
 			r.y = 0;
-			r.w = 26;
-			r.h = 26;
-			if (textimsub_mousecheck_opt(g_posX, g_posY, &r)) {
-				g_lastPosY = i;
-				ret = 1;
+			r.w = BAR_KEY_SIZE;
+			r.h = BAR_KEY_SIZE;
+			if (textimsub_mousecheck_opt(g_posX, g_posY, &r)) {  /* NOTE: bug: hits hidden entries too */
+				g_hoverKey = i;
+				used = 1;
 				break;
 			}
 		}
 	}
 
 	button = m->button;
-	if (button == 0) {
-		if (g_lastPosY >= 0) {
-			g_lastPosX = g_lastPosY;
-			g_zoneState = 1;
+	if (button == TEXTIM_MOUSE_DOWN) {
+		if (g_hoverKey >= 0) {
+			g_pressedKey = g_hoverKey;
+			g_dragState = TEXTIM_DRAG_PRESSED;
 			g_dragBaseX = g_posX;
 			g_dragBaseY = g_posY;
 			g_dragMouseX = skb_mouse_pos.x;
 			g_dragMouseY = skb_mouse_pos.y;
 		}
-	} else if (button == 1) {
-		if (g_lastPosY >= 0 && g_lastPosX == g_lastPosY && !fepmain_runningconvert())
-			skbmain_modebar_select(g_lastPosY);
-		g_lastPosX = -1;
-		g_zoneState = 0;
+	} else if (button == TEXTIM_MOUSE_UP) {
+		if (g_hoverKey >= 0 && g_pressedKey == g_hoverKey && !fepmain_runningconvert())
+			skbmain_modebar_select(g_hoverKey);
+		g_pressedKey = -1;
+		g_dragState = TEXTIM_DRAG_NONE;
 	}
-	return ret;
+	return used;
 }
 
 int skbbar_init(void)
 {
 	g_posX = 0;
 	g_posY = 0;
-	g_lastPosX = -1;
-	g_lastPosY = -1;
-	g_zoneState = 0;
+	g_pressedKey = -1;
+	g_hoverKey = -1;
+	g_dragState = TEXTIM_DRAG_NONE;
 	skbbar_clear_modedata();
 	return 1;
 }
@@ -264,67 +264,66 @@ int skbbar_shutdown(void)
 	return 1;
 }
 
-/* Copies the mode data and recomputes the clamp margins from the key
- * rectangles laid out at x = i * 26. */
+/* Sets the icons of the `count` entries and the size of the bar. */
 void skbbar_set_modedata(int *data, int count)
 {
 	int i;
 	int outX, outY, outX2, outY2;
 
-	memcpy(g_modeDataBuf, data, count * 4);
+	memcpy(g_entryIcons, data, count * 4);
 
 	g_entryCount = count;
-	if (count < g_selIndex)
-		g_selIndex = 0;
+	if (count < g_selEntry)
+		g_selEntry = 0;
 
 	outY2 = 0;
 	outX2 = 0;
 	for (i = 0; i < g_entryCount; i++) {
 		TexSprite r;
 
-		r.x = i * 26;
+		r.x = i * BAR_KEY_SIZE;
 		r.y = 0;
-		r.w = 26;
-		r.h = 26;
+		r.w = BAR_KEY_SIZE;
+		r.h = BAR_KEY_SIZE;
 		textimsub_calc_opt(&r, &outX, &outY, &outX2, &outY2);
 	}
 
-	g_clampMarginX = outX2;
-	g_clampMarginY = outY2;
+	g_width = outX2;
+	g_height = outY2;
 }
 
 void skbbar_clear_modedata(void)
 {
 	g_entryCount = 0;
-	g_selIndex = 0;
-	g_clampMarginY = 0;
-	g_clampMarginX = 0;
-	g_lastPosX = -1;
-	g_lastPosY = -1;
+	g_selEntry = 0;
+	g_height = 0;
+	g_width = 0;
+	g_pressedKey = -1;
+	g_hoverKey = -1;
 }
 
 void skbbar_select_modedata(int index)
 {
-	g_selIndex = index;
+	g_selEntry = index;
 }
 
-void skbbar_exec(SkbKey *arg)
+void skbbar_exec(SkbKey *owner)
 {
 	skbbar_sync();
 
 	if (textim_SkbCheckShown() && skbmain_checkshown() && !skbmain_show_help_flag)
-		skbbar_draw(arg);
+		skbbar_draw(owner);
 }
 
-void skbbar_move(int x, int y, int flag)
+void skbbar_move(int x, int y, int clamp)
 {
-	if (flag) {
+	if (clamp) {
 		const TextIM_Bounds *box = &TextIM_arg.screen;
 
-		if (x + g_clampMarginX > box->maxX - box->marginX)
-			x = box->maxX - box->marginX - g_clampMarginX;
-		if (y + g_clampMarginY > box->maxY - box->marginY)
-			y = box->maxY - box->marginY - g_clampMarginY;
+		if (x + g_width > box->maxX - box->marginX)
+			x = box->maxX - box->marginX - g_width;
+		if (y + g_height > box->maxY - box->marginY)
+			y = box->maxY - box->marginY - g_height;
 		if (x < box->minX)
 			x = box->minX;
 		if (y < box->minY)

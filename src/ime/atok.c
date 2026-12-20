@@ -9,6 +9,7 @@
 #include <dlfcn.h>
 #include "textim_debug.h"
 #include "atok.h"
+#include "atok_tables.h"
 #include "fepbar.h"
 #include "feplist.h"
 #include "fepmain.h"
@@ -16,59 +17,79 @@
 
 typedef void *AtokHandle;
 
+/* Functions of pAtokCommunicate. */
+#define ATOK_FN_ON 1          /* turns the conversion on */
+#define ATOK_FN_OFF 2         /* turns it off */
+#define ATOK_FN_KANAMODE 28   /* kana.mode */
+#define ATOK_FN_INPUTMODE 37  /* args.param 1, or 2 for half-width direct input */
+#define ATOK_FN_SUBMODE 47    /* args.param: a submode of ict_conv_table */
+#define ATOK_FN_TABLE 178     /* loads a table: AtokOpenMsg */
+#define ATOK_FN_KEY 352       /* key.code, and key.arg for ATOK_KEY_UCS2 */
+#define ATOK_FN_CANDLIST 822  /* args.param: the candidate to choose, or 0xFFFF to read them all */
+
+/* Key codes of ATOK_FN_KEY besides FEP_KEY_*. */
+#define ATOK_KEY_NONE 0xffff  /* no key, as in the key maps; sent around every request */
+#define ATOK_KEY_UCS2 0x7ffb  /* key.arg is a UCS-2 character */
+
 static AtokHandle g_atokHandle = 0;
-static int g_atokInited = 0;          /* atok_connect succeeded */
+static int g_atokInited = 0;  /* atok_connect succeeded */
 int atok_havepreedit, atok_preeditcurpos, atok_halfchar_flag;
-static int g_atokModeActive;    /* kana mode already active */
+static int g_atokModeActive;  /* the conversion is on */
 
-/* Header of the candidate request, at +0x100 of the message buffer. */
+/* Argument block of a request, at +0x100 of the message buffer. */
 typedef struct {
-	/* 0x00 */ unsigned short type;
-	unsigned char pad1[4];
-	/* 0x06 */ unsigned short count;
-	unsigned char pad2[28];
-	/* 0x24 */ short *textPtr;
-	/* 0x28 */ unsigned char *lenSrcPtr;
+	/* 0x00 */ unsigned short param;
+	/* 0x02 */ unsigned char pad_02[4];
+	/* 0x06 */ unsigned short count;  /* candidates returned */
+	/* 0x08 */ unsigned char pad_08[28];
+	/* 0x24 */ short *textPtr;           /* receives the texts, one after the other */
+	/* 0x28 */ unsigned char *lenSrcPtr;  /* receives their lengths */
 	/* 0x2C */ void *extraPtr;
-} AtokMsgHdr;
+} AtokArgs;
 
-/* Current candidate state, at +0x44 of the message buffer. */
+/* Engine state after a request, at +0x44 of the message buffer. */
 typedef struct {
-	unsigned short preeditLen;
-	unsigned char pad_02[4];
-	unsigned short cursorPos;
-	unsigned char pad_08[16];
-	unsigned char inputMode;
-	unsigned char pad_19[1];
-	unsigned short modeFlags;
-} AtokCandState;
+	/* 0x00 */ unsigned short preeditLen;
+	/* 0x02 */ unsigned char pad_02[4];
+	/* 0x06 */ unsigned short cursorPos;
+	/* 0x08 */ unsigned char pad_08[16];
+	/* 0x18 */ unsigned char inputMode;  /* 1: conversion on */
+	/* 0x19 */ unsigned char pad_19[1];
+	/* 0x1A */ unsigned short modeFlags;  /* ATOK_MODE_* */
+} AtokState;
+
+/* AtokState::modeFlags. */
+#define ATOK_MODE_HIRAGANA 0x01
+#define ATOK_MODE_KATAKANA 0x02
+#define ATOK_MODE_ALNUM 0x04
+#define ATOK_MODE_HALF 0x08   /* half-width katakana or alphanumerics */
+#define ATOK_MODE_FIXED 0x10  /* fixed input */
 
 static union {
 	unsigned char raw[352];
-	struct {                       /* simple messages (atok_sendmsg) */
-		unsigned short pad0;
+	struct {  /* ATOK_FN_KEY */
+		/* 0x00 */ unsigned short pad_00;
 		/* 0x02 */ unsigned short code;
-		unsigned char pad4[14];
+		/* 0x04 */ unsigned char pad_04[14];
 		/* 0x12 */ unsigned short arg;
 	} key;
 	struct {
-		unsigned char pad0[68];
-		/* 0x44 */ AtokCandState state;
-		unsigned char pad1[256 - 68 - sizeof(AtokCandState)];
-		/* 0x100 */ AtokMsgHdr header;
-	} cand;
-	struct {
-		char pad[256];
-		short mode;
+		/* 0x00 */ unsigned char pad_00[68];
+		/* 0x44 */ AtokState state;
+		/* 0x60 */ unsigned char pad_60[256 - 68 - sizeof(AtokState)];
+		/* 0x100 */ AtokArgs args;
+	} body;
+	struct {  /* ATOK_FN_KANAMODE */
+		/* 0x00 */ char pad_00[256];
+		/* 0x100 */ short mode;
 	} kana;
 } g_atokMsg;
 
-#define CAND_MAX 300
-static unsigned char g_candLenSrc[CAND_MAX];
-static unsigned char g_candExtra[CAND_MAX];
+static unsigned char g_candLenSrc[FEPLIST_MAX_CANDS];
+static unsigned char g_candExtra[FEPLIST_MAX_CANDS];
 static short g_candTextBuf[1450];
-static int g_candLenOut[CAND_MAX];
-static short *g_candPtrOut[CAND_MAX];
+static int g_candLenOut[FEPLIST_MAX_CANDS];
+static short *g_candPtrOut[FEPLIST_MAX_CANDS];
 
 const char szAtokEnginePath[] = "/usr/lib/locale/ja/atokserver/";
 const char szAtokUsersBasePath[] = "/var/locale/ja/atokserver/users/";
@@ -154,8 +175,13 @@ static int unicode_readhex(unsigned char **pp, int maxlen)
 	return val;
 }
 
-/* Parses 16 hex pairs into keyIndex, then up to 800 groups of five into keyData,
- * with 4-digit fields; s is advanced as a cursor. */
+/* Key map: for each group the range [first, end) of its entries, then the entries, each
+ * four key codes (ATOK_KEY_NONE when unused) and the engine function they call. */
+#define ATOK_KEYMAP_GROUPS 16
+#define ATOK_KEYMAP_ENTRIES 800
+#define ATOK_KEYMAP_ENTRY 5  /* shorts per entry */
+
+/* Parses a key map from 4-digit hex fields. Returns the number of entries. */
 static int unicode_parsetable(unsigned char *s, unsigned short *keyIndex, unsigned short *keyData)
 {
 	unsigned int i;
@@ -173,7 +199,7 @@ static int unicode_parsetable(unsigned char *s, unsigned short *keyIndex, unsign
 		d[1] = unicode_readhex(&s, 4);
 		d += 2;
 		i++;
-	} while (i < 16);
+	} while (i < ATOK_KEYMAP_GROUPS);
 
 	i = 0;
 	d = keyData;
@@ -185,28 +211,31 @@ static int unicode_parsetable(unsigned char *s, unsigned short *keyIndex, unsign
 		d[2] = unicode_readhex(&s, 4);
 		d[3] = unicode_readhex(&s, 4);
 		d[4] = unicode_readhex(&s, 4);
-		d += 5;
+		d += ATOK_KEYMAP_ENTRY;
 		i++;
-	} while (i < 800);
+	} while (i < ATOK_KEYMAP_ENTRIES);
 
 	return i;
 }
 
-/* Romaji table: count entries of ent, followed by tail shorts as many as
- * the three fields of the last entry add up to. */
-struct UniBlob {
-	int count;
-	int unk_04;
-	int w[96];
-	struct {
-		unsigned short code;
-		unsigned char b1;
-		unsigned char b2;
-	} ent[550];
-	unsigned short tail[3300];
-};
+#define ATOK_ROMA_CHARS 96  /* ASCII 0x20..0x7F */
 
-static int unicode_parseblob(unsigned char *s, struct UniBlob *t)
+/* Romaji table: entries sorted by their romaji, each a romaji sequence and the kana it gives,
+ * both in text. The meaning of unk_04 is known only to the engine. */
+struct AtokRomaTable {
+	/* 0x0000 */ int count;
+	/* 0x0004 */ int unk_04;
+	/* 0x0008 */ int index[ATOK_ROMA_CHARS];  /* per character: first entry << 16 | entries starting with it */
+	/* 0x0188 */ struct {
+		unsigned short offset;    /* into text */
+		unsigned char romajiLen;
+		unsigned char kanaLen;    /* UCS-2 characters after the romaji */
+	} ent[550];
+	/* 0x0A20 */ unsigned short text[3300];
+}; /* size = 0x23E8 */
+
+/* Parses a romaji table from hex fields. Returns the number of entries. */
+static int unicode_parseblob(unsigned char *s, struct AtokRomaTable *t)
 {
 	unsigned int i;
 	unsigned int n;
@@ -219,26 +248,26 @@ static int unicode_parseblob(unsigned char *s, struct UniBlob *t)
 
 	i = 0;
 	do {
-		t->w[i] = unicode_readhex(&s, 8);
+		t->index[i] = unicode_readhex(&s, 8);
 		i++;
-	} while (i < 96);
+	} while (i < ATOK_ROMA_CHARS);
 
 	i = 0;
 	n = t->count;
 	if (n != 0) {
 		do {
-			t->ent[i].code = unicode_readhex(&s, 4);
-			t->ent[i].b1 = unicode_readhex(&s, 2);
-			t->ent[i].b2 = unicode_readhex(&s, 2);
+			t->ent[i].offset = unicode_readhex(&s, 4);
+			t->ent[i].romajiLen = unicode_readhex(&s, 2);
+			t->ent[i].kanaLen = unicode_readhex(&s, 2);
 			i++;
 		} while (i < n);
 	}
 
-	n = t->ent[i - 1].code + t->ent[i - 1].b1 + t->ent[i - 1].b2;
+	n = t->ent[i - 1].offset + t->ent[i - 1].romajiLen + t->ent[i - 1].kanaLen;
 	if (n != 0) {
 		i = 0;
 		do {
-			t->tail[i] = unicode_readhex(&s, 4);
+			t->text[i] = unicode_readhex(&s, 4);
 			i++;
 		} while (i < n);
 	}
@@ -261,36 +290,37 @@ unsigned char ps2ime_roma[] = {
 };
 
 /* Engine configuration given to pAtokCreateSession. The engine is a separate
- * library, so most fields are known only by the defaults atok_bind writes. */
-#define AOP12_OPT_PS2IME_TABLES 38 /* unk_40 entry: 1 with the ps2ime key and romaji tables */
-
+ * library, so most fields are known only by the defaults atok_bind writes; the
+ * fields it does not set keep the 0xFF of its fill. */
 struct AOP12Conf {
-	short unk_00;
-	short pad_02[3];
-	int unk_08;
-	unsigned short *userName;
-	int unk_10;
-	int pad_14[3];
-	unsigned char unk_20[20];
-	short speed;
-	short unk_36;
-	unsigned char unk_38[4];
-	int pad_3C;
-	short unk_40[74];
-	char pad_D4[44];
-	unsigned short *dicNames[7][16];
-	unsigned char unk_2C0[3][16];
-	unsigned char pad_2F0[32];
-	short unk_310[3];
-	char pad_316[26];
-	unsigned char dicAttr[7][16]; /* one byte per dictionary slot of dicNames */
-	char pad_3A0[96];
-};
+	/* 0x000 */ short unk_00;
+	/* 0x002 */ short pad_02[3];
+	/* 0x008 */ int unk_08;
+	/* 0x00C */ unsigned short *userName;  /* wide */
+	/* 0x010 */ int unk_10;
+	/* 0x014 */ int pad_14[3];
+	/* 0x020 */ unsigned char unk_20[20];
+	/* 0x034 */ short speed;
+	/* 0x036 */ short unk_36;
+	/* 0x038 */ unsigned char unk_38[4];
+	/* 0x03C */ int pad_3C;
+	/* 0x040 */ short unk_40[74];
+	/* 0x0D4 */ char pad_D4[44];
+	/* 0x100 */ unsigned short *dicNames[7][16];  /* paths of the dictionaries, by group */
+	/* 0x2C0 */ unsigned char unk_2C0[3][16];
+	/* 0x2F0 */ unsigned char pad_2F0[32];
+	/* 0x310 */ short unk_310[3];
+	/* 0x316 */ char pad_316[26];
+	/* 0x330 */ unsigned char dicAttr[7][16];  /* one byte per dictionary slot of dicNames */
+	/* 0x3A0 */ char pad_3A0[96];
+}; /* size = 0x400 */
+
+#define AOP12_OPT_PS2IME_TABLES 38  /* unk_40 entry: 1 with the ps2ime key map and romaji table */
 
 struct AOP12Conf stAOP12_conf;
-unsigned short stAOP12_keyindex[32];
-unsigned short stAOP12_keydata[4000];
-struct UniBlob stAOP12_romainfo;
+unsigned short stAOP12_keyindex[ATOK_KEYMAP_GROUPS * 2];
+unsigned short stAOP12_keydata[ATOK_KEYMAP_ENTRIES * ATOK_KEYMAP_ENTRY];
+struct AtokRomaTable stAOP12_romainfo;
 char szUserName[4095];
 unsigned short wzUserName[4095];
 char szAtokDicPath[4095];
@@ -306,8 +336,8 @@ char szSystemDicName5[4095];
 unsigned short szDummyName[1] = { 0 };
 
 /* Fills the engine configuration stAOP12_conf: wide user name, user and
- * system dictionary paths, key and romaji tables. mode selects the tables
- * (0 = ps2ime, else atok12n); speed goes to +52, clamped to 30..100. */
+ * system dictionary paths, key map and romaji table. mode selects the tables
+ * (0 = ps2ime, else atok12n); a positive speed is clamped to 30..100. */
 static int atok_bind(int mode, int speed)
 {
 	struct passwd *pw;
@@ -327,7 +357,7 @@ static int atok_bind(int mode, int speed)
 	strcat(szAtokDicPath, szUserName);
 	strcat(szAtokDicPath, "/");
 
-	memset(&stAOP12_conf, 255, 1024);
+	memset(&stAOP12_conf, 0xff, sizeof(stAOP12_conf));
 	stAOP12_conf.unk_08 = 0;
 	stAOP12_conf.userName = wzUserName;
 	stAOP12_conf.unk_10 = 0;
@@ -444,58 +474,69 @@ static int atok_bind(int mode, int speed)
 
 	if (mode == 0) {
 		stAOP12_conf.unk_40[AOP12_OPT_PS2IME_TABLES] = 1;
-		memset(stAOP12_keydata, 0, 8000);
+		memset(stAOP12_keydata, 0, sizeof(stAOP12_keydata));
 		unicode_parsetable(ps2ime_key, stAOP12_keyindex, stAOP12_keydata);
-		memset(&stAOP12_romainfo, 0, 9192);
+		memset(&stAOP12_romainfo, 0, sizeof(stAOP12_romainfo));
 		unicode_parseblob(ps2ime_roma, &stAOP12_romainfo);
 	} else {
 		stAOP12_conf.unk_40[AOP12_OPT_PS2IME_TABLES] = 0;
-		memset(stAOP12_keydata, 0, 8000);
+		memset(stAOP12_keydata, 0, sizeof(stAOP12_keydata));
 		unicode_parsetable(atok12n_key, stAOP12_keyindex, stAOP12_keydata);
-		memset(&stAOP12_romainfo, 0, 9192);
+		memset(&stAOP12_romainfo, 0, sizeof(stAOP12_romainfo));
 		unicode_parseblob(atok12n_roma, &stAOP12_romainfo);
 	}
 	return 1;
 }
 
-/* Init message of pAtokCommunicate(178, ...); the same local is reused for
- * both calls, so fields not rewritten keep the first call's values. */
+/* Message of ATOK_FN_TABLE; the same local is reused for both tables, so
+ * fields not rewritten keep the first call's values. */
 typedef struct {
-	unsigned char pad0[256];
+	/* 0x000 */ unsigned char pad_000[256];
 	/* 0x100 */ unsigned short type;
-	/* 0x102 */ unsigned short table;
+	/* 0x102 */ unsigned short table;  /* ATOK_TABLE_* */
 	/* 0x104 */ unsigned short indexCount;
 	/* 0x106 */ unsigned short dataCount;
-	/* 0x108 */ unsigned char pad1[24];
-	/* 0x120 */ void *p[16];
+	/* 0x108 */ unsigned char pad_108[24];
+	/* 0x120 */ void *p[16];  /* the parts of the table */
 } AtokOpenMsg;
 
-/* Engine event, passed by fepmain to atok_cmmu and atok_setcandlist. */
+#define ATOK_TABLE_KEYMAP 0
+#define ATOK_TABLE_ROMAJI 2
+
+/* The message buffer after a request, as atok_cmmu reads it. The engine is a separate
+ * library: unk_120 and unk_124 are known only by the store made on them here. */
 typedef struct {
-	/* 0x00 */ unsigned short type;
-	/* 0x02 */ unsigned char pad2[10];
-	/* 0x0C */ unsigned short keyCode;  /* subtype when type == 1 */
-	/* 0x0E */ unsigned char unk_0E;
-	/* 0x0F */ unsigned char pad3[3];
-	/* 0x12 */ unsigned short ucs2;
+	/* 0x00 */ unsigned short type;  /* ATOK_EV_KEY, 17: answered with request 294 */
+	/* 0x02 */ unsigned char pad_02[10];
+	/* 0x0C */ unsigned short keyCode;  /* ATOK_EV_KEY: a key the engine gives back */
+	/* 0x0E */ unsigned char candAction;  /* 128, 144: the current candidate moved */
+	/* 0x0F */ unsigned char pad_0F[3];
+	/* 0x12 */ unsigned short ucs2;  /* the character of an ATOK_KEY_UCS2 key */
 	/* 0x14 */ unsigned short candCount;
 	/* 0x16 */ unsigned short candIndex;
-	/* 0x18 */ unsigned char pad1[40];
+	/* 0x18 */ unsigned char pad_18[40];
 	/* 0x40 */ unsigned short update;  /* 0 = nothing to do */
-	/* 0x42 */ unsigned short flags;
+	/* 0x42 */ unsigned short flags;  /* ATOK_EV_* */
 	/* 0x44 */ unsigned short preeditLen;
-	/* 0x46 */ unsigned char pad4[8];
+	/* 0x46 */ unsigned char pad_46[8];
 	/* 0x4E */ unsigned short commitLen;
-	/* 0x50 */ unsigned char pad5[48];
+	/* 0x50 */ unsigned char pad_50[48];
 	/* 0x80 */ unsigned short *preedit;  /* preedit characters */
 	/* 0x84 */ unsigned short *preeditAttr;  /* preedit attributes */
-	/* 0x88 */ unsigned char pad6[16];
+	/* 0x88 */ unsigned char pad_88[16];
 	/* 0x98 */ unsigned short *commit;  /* committed text */
-	/* 0x9C */ unsigned char pad7[132];
-	/* 0x120 */ int unk_120;
+	/* 0x9C */ unsigned char pad_9C[132];
+	/* 0x120 */ int unk_120;  /* cleared for request 294 */
 	/* 0x124 */ int unk_124;
 } AtokEvent;
 
+#define ATOK_EV_KEY 1  /* AtokEvent::type: a key the engine gives back */
+
+/* AtokEvent::flags. */
+#define ATOK_EV_PREEDIT 0x0001    /* the preedit changed */
+#define ATOK_EV_COMMIT 0x0010     /* text was committed */
+#define ATOK_EV_CANDLIST 0x5000   /* a new candidate list (either bit) */
+#define ATOK_EV_CANDCLOSE 0x2000  /* the candidate list is closed */
 
 /* Fetches the candidate list from the engine into the g_cand* tables and
  * hands it to feplist, or closes or moves the list. */
@@ -503,32 +544,34 @@ __inline__ void atok_setcandlist(AtokHandle h, AtokEvent *info)
 {
 	unsigned short flags = info->flags;
 
-	if (flags & 0x5000) {
-		AtokMsgHdr *hdr = &g_atokMsg.cand.header;
+	if (flags & ATOK_EV_CANDLIST) {
+		AtokArgs *args = &g_atokMsg.body.args;
 		int i, off;
 
 		feplist_open();
 
-		hdr->type = 0xffff;
-		hdr->textPtr = g_candTextBuf;
-		hdr->lenSrcPtr = g_candLenSrc;
-		hdr->extraPtr = g_candExtra;
-		pAtokCommunicate(822, h, g_atokMsg.raw);
+		args->param = 0xffff;
+		args->textPtr = g_candTextBuf;
+		args->lenSrcPtr = g_candLenSrc;
+		args->extraPtr = g_candExtra;
+		pAtokCommunicate(ATOK_FN_CANDLIST, h, g_atokMsg.raw);
 
 		off = 0;
-		for (i = 0; i < g_atokMsg.cand.header.count; i++) {
+		for (i = 0; i < g_atokMsg.body.args.count; i++) {
 			g_candLenOut[i] = g_candLenSrc[i];
 			g_candPtrOut[i] = g_candTextBuf + off;
 			off += g_candLenSrc[i];
 		}
 		feplist_setstring(info->candIndex, info->candCount, g_candLenOut, g_candPtrOut);
-	} else if (flags & 0x2000) {
+	} else if (flags & ATOK_EV_CANDCLOSE) {
 		feplist_close();
 	} else {
 		feplist_setcurrent(info->candIndex, info->candCount);
 	}
 }
 
+/* Sends request code and handles the result: a key given back, the committed text, the
+ * preedit, the candidate list and the input mode. Returns 1 if the engine updated its state. */
 int atok_cmmu(AtokHandle h, int code, AtokEvent *msg)
 {
 	unsigned int type;
@@ -539,20 +582,20 @@ int atok_cmmu(AtokHandle h, int code, AtokEvent *msg)
 
 	type = msg->type;
 	switch (type) {
-	case 0x8540:
+	case 0x8540:  /* nothing to do */
 		break;
-	case 0x100:
+	case 0x100:  /* nothing to do for these */
 	case 0x9000:
 	case 0xa000:
-	case 0xb000:  /* redundant as written */
+	case 0xb000:
 		break;
 	case 17:
 		msg->unk_120 = 0;
 		msg->unk_124 = 0;
 		pAtokCommunicate(294, h, msg);
 		break;
-	case 1:
-		if (msg->keyCode != 32763)
+	case ATOK_EV_KEY:
+		if (msg->keyCode != ATOK_KEY_UCS2)
 			fepmain_recvkey(msg->keyCode);
 		else
 			fepmain_recvucs2(msg->ucs2);
@@ -562,70 +605,70 @@ int atok_cmmu(AtokHandle h, int code, AtokEvent *msg)
 	if (msg->update == 0)
 		return 0;
 
-	if (msg->flags & 0x10)
+	if (msg->flags & ATOK_EV_COMMIT)
 		fepmain_setcommit(msg->commitLen, msg->commit);
-	if (msg->flags & 1)
+	if (msg->flags & ATOK_EV_PREEDIT)
 		fepmain_setpreedit(msg->preeditLen, msg->preedit, msg->preeditAttr);
 
 	flags = msg->flags;
-	if ((flags & 0x7000) || msg->unk_0E == 128 || msg->unk_0E == 144)
+	if ((flags & (ATOK_EV_CANDLIST | ATOK_EV_CANDCLOSE)) || msg->candAction == 128 || msg->candAction == 144)
 		atok_setcandlist(h, msg);
 
-	atok_havepreedit = g_atokMsg.cand.state.preeditLen != 0;
-	atok_preeditcurpos = g_atokMsg.cand.state.cursorPos;
+	atok_havepreedit = g_atokMsg.body.state.preeditLen != 0;
+	atok_preeditcurpos = g_atokMsg.body.state.cursorPos;
 
 	if (msg->update == 0)
 		return 0;
 
-	switch (g_atokMsg.cand.state.inputMode) {
+	switch (g_atokMsg.body.state.inputMode) {
 	case 0:
 		atok_halfchar_flag = 1;
-		fepbar_disp_mode(-1);
+		fepbar_disp_mode(FEPBAR_MODE_DIRECT);
 		return 1;
 	case 2:
 		atok_halfchar_flag = 1;
-		fepbar_disp_mode(-1);
+		fepbar_disp_mode(FEPBAR_MODE_DIRECT);
 		return 1;
 	case 1:
 		atok_halfchar_flag = 0;
-		if (g_atokMsg.cand.state.modeFlags & 1) {
-			if (g_atokMsg.cand.state.modeFlags & 0x10)
-				fepbar_disp_mode(5);
+		if (g_atokMsg.body.state.modeFlags & ATOK_MODE_HIRAGANA) {
+			if (g_atokMsg.body.state.modeFlags & ATOK_MODE_FIXED)
+				fepbar_disp_mode(FEPBAR_MODE_FIXED + FEPBAR_MODE_HIRAGANA);
 			else
-				fepbar_disp_mode(0);
+				fepbar_disp_mode(FEPBAR_MODE_HIRAGANA);
 		}
 
-		if (g_atokMsg.cand.state.modeFlags & 2) {
-			if (g_atokMsg.cand.state.modeFlags & 8) {
-				if (g_atokMsg.cand.state.modeFlags & 0x10)
-					fepbar_disp_mode(7);
+		if (g_atokMsg.body.state.modeFlags & ATOK_MODE_KATAKANA) {
+			if (g_atokMsg.body.state.modeFlags & ATOK_MODE_HALF) {
+				if (g_atokMsg.body.state.modeFlags & ATOK_MODE_FIXED)
+					fepbar_disp_mode(FEPBAR_MODE_FIXED + FEPBAR_MODE_HALF_KATAKANA);
 				else
-					fepbar_disp_mode(2);
+					fepbar_disp_mode(FEPBAR_MODE_HALF_KATAKANA);
 			} else {
-				if (g_atokMsg.cand.state.modeFlags & 0x10)
-					fepbar_disp_mode(6);
+				if (g_atokMsg.body.state.modeFlags & ATOK_MODE_FIXED)
+					fepbar_disp_mode(FEPBAR_MODE_FIXED + FEPBAR_MODE_KATAKANA);
 				else
-					fepbar_disp_mode(1);
+					fepbar_disp_mode(FEPBAR_MODE_KATAKANA);
 			}
 		}
 
-		if (g_atokMsg.cand.state.modeFlags & 4) {
-			if (g_atokMsg.cand.state.modeFlags & 8) {
-				if (g_atokMsg.cand.state.modeFlags & 0x10)
-					fepbar_disp_mode(9);
+		if (g_atokMsg.body.state.modeFlags & ATOK_MODE_ALNUM) {
+			if (g_atokMsg.body.state.modeFlags & ATOK_MODE_HALF) {
+				if (g_atokMsg.body.state.modeFlags & ATOK_MODE_FIXED)
+					fepbar_disp_mode(FEPBAR_MODE_FIXED + FEPBAR_MODE_HALF_ALNUM);
 				else
-					fepbar_disp_mode(4);
+					fepbar_disp_mode(FEPBAR_MODE_HALF_ALNUM);
 			} else {
-				if (g_atokMsg.cand.state.modeFlags & 0x10)
-					fepbar_disp_mode(8);
+				if (g_atokMsg.body.state.modeFlags & ATOK_MODE_FIXED)
+					fepbar_disp_mode(FEPBAR_MODE_FIXED + FEPBAR_MODE_ALNUM);
 				else
-					fepbar_disp_mode(3);
+					fepbar_disp_mode(FEPBAR_MODE_ALNUM);
 			}
 		}
 		break;
 	default:
 		atok_halfchar_flag = 1;
-		fepbar_disp_mode(-1);
+		fepbar_disp_mode(FEPBAR_MODE_DIRECT);
 		break;
 	}
 	return 1;
@@ -640,33 +683,33 @@ int atok_sendmsg(int type, int code)
 		return 0;
 
 	switch (type) {
-	case 0:
+	case ATOK_SEND_KEY:
 		g_atokMsg.key.code = c;
 		g_atokMsg.key.arg = 0;
-		atok_cmmu(h, 352, g_atokMsg.raw);
+		atok_cmmu(h, ATOK_FN_KEY, g_atokMsg.raw);
 		break;
-	case 1:
-		g_atokMsg.key.code = 32763;
+	case ATOK_SEND_UCS2:
+		g_atokMsg.key.code = ATOK_KEY_UCS2;
 		g_atokMsg.key.arg = c;
-		atok_cmmu(h, 352, g_atokMsg.raw);
+		atok_cmmu(h, ATOK_FN_KEY, g_atokMsg.raw);
 		break;
-	case 2:
-		atok_sendmsg(0, 0xffff);
+	case ATOK_SEND_CLEAR:
+		atok_sendmsg(ATOK_SEND_KEY, ATOK_KEY_NONE);
 		while (atok_havepreedit) {
 			g_atokMsg.key.code = FEP_KEY_ESCAPE;
 			g_atokMsg.key.arg = 0;
-			atok_cmmu(h, 352, g_atokMsg.raw);
+			atok_cmmu(h, ATOK_FN_KEY, g_atokMsg.raw);
 		}
-		atok_sendmsg(0, 0xffff);
+		atok_sendmsg(ATOK_SEND_KEY, ATOK_KEY_NONE);
 		break;
-	case 3:
-		atok_sendmsg(0, 0xffff);
-		g_atokMsg.cand.header.type = c;
-		atok_cmmu(h, 822, g_atokMsg.raw);
-		g_atokMsg.key.code = 795;
+	case ATOK_SEND_SELECT:
+		atok_sendmsg(ATOK_SEND_KEY, ATOK_KEY_NONE);
+		g_atokMsg.body.args.param = c;
+		atok_cmmu(h, ATOK_FN_CANDLIST, g_atokMsg.raw);
+		g_atokMsg.key.code = FEP_KEY_KEYPAD | FEP_KEY_ESCAPE;
 		g_atokMsg.key.arg = 0;
-		atok_cmmu(h, 352, g_atokMsg.raw);
-		atok_sendmsg(0, 0xffff);
+		atok_cmmu(h, ATOK_FN_KEY, g_atokMsg.raw);
+		atok_sendmsg(ATOK_SEND_KEY, ATOK_KEY_NONE);
 		break;
 	default:
 		break;
@@ -674,56 +717,58 @@ int atok_sendmsg(int type, int code)
 	return 1;
 }
 
+/* mode 1 turns the conversion on, 0 off, 2 toggles it; then sub selects a submode
+ * (ict_conv_table), 0 for half-width direct input. A negative sub skips the submode. */
 int atok_set_inputmode(int mode, int sub)
 {
 	AtokHandle h = g_atokHandle;
-	int errFlag;
+	int halfchar;
 
 	if (!h)
 		return 0;
 
-	atok_sendmsg(0, 0xffff);
+	atok_sendmsg(ATOK_SEND_KEY, ATOK_KEY_NONE);
 
 	if (!g_atokModeActive) {
 		if (mode > 0) {
-			atok_cmmu(h, 1, g_atokMsg.raw);
+			atok_cmmu(h, ATOK_FN_ON, g_atokMsg.raw);
 			g_atokModeActive = 1;
 		}
 	} else {
 		if (mode == 0 || mode == 2) {
-			atok_cmmu(h, 2, g_atokMsg.raw);
+			atok_cmmu(h, ATOK_FN_OFF, g_atokMsg.raw);
 			g_atokModeActive = 0;
 		}
 	}
 
-	atok_sendmsg(0, 0xffff);
+	atok_sendmsg(ATOK_SEND_KEY, ATOK_KEY_NONE);
 
 	if (sub < 0) {
 		int inactive = !g_atokModeActive;
 		atok_halfchar_flag = inactive;
 		if (inactive)
-			fepbar_disp_mode(-1);
+			fepbar_disp_mode(FEPBAR_MODE_DIRECT);
 		return -1;
 	}
 
 	if (sub == 0) {
-		g_atokMsg.cand.header.type = 2;
-		atok_cmmu(h, 37, g_atokMsg.raw);
+		g_atokMsg.body.args.param = 2;
+		atok_cmmu(h, ATOK_FN_INPUTMODE, g_atokMsg.raw);
 	} else {
-		g_atokMsg.cand.header.type = (unsigned short)sub;
-		atok_cmmu(h, 47, g_atokMsg.raw);
-		g_atokMsg.cand.header.type = 1;
-		atok_cmmu(h, 37, g_atokMsg.raw);
+		g_atokMsg.body.args.param = (unsigned short)sub;
+		atok_cmmu(h, ATOK_FN_SUBMODE, g_atokMsg.raw);
+		g_atokMsg.body.args.param = 1;
+		atok_cmmu(h, ATOK_FN_INPUTMODE, g_atokMsg.raw);
 	}
 
-	atok_sendmsg(0, 0xffff);
+	atok_sendmsg(ATOK_SEND_KEY, ATOK_KEY_NONE);
 
-	errFlag = 0;
+	halfchar = 0;
 	if (sub == 0 || g_atokModeActive == 0)
-		errFlag = 1;
-	atok_halfchar_flag = errFlag;
-	if (errFlag)
-		fepbar_disp_mode(-1);
+		halfchar = 1;
+	atok_halfchar_flag = halfchar;
+	if (halfchar)
+		fepbar_disp_mode(FEPBAR_MODE_DIRECT);
 	return 1;
 }
 
@@ -732,52 +777,50 @@ __inline__ int atok_set_kanamode(int mode)
 	AtokHandle h = g_atokHandle;
 	if (!h)
 		return 0;
-	atok_sendmsg(0, 0xffff);
+	atok_sendmsg(ATOK_SEND_KEY, ATOK_KEY_NONE);
 	g_atokMsg.kana.mode = (short)mode;
-	atok_cmmu(h, 28, &g_atokMsg.kana);
-	atok_sendmsg(0, 0xffff);
+	atok_cmmu(h, ATOK_FN_KANAMODE, &g_atokMsg.kana);
+	atok_sendmsg(ATOK_SEND_KEY, ATOK_KEY_NONE);
 	return 1;
 }
 
 /* Creates the engine session with the atok_bind configuration and sends it
- * the key tables and the romaji table. */
+ * the key map and the romaji table. */
 int atok_open(void)
 {
 	AtokOpenMsg msg;
 	void *handle;
 	void *h;
-	void *hh;
-	unsigned short localbuf[2];
+	unsigned short empty[2];
 
-	localbuf[0] = 0;
+	empty[0] = 0;
 	handle = pAtokCreateSession(&stAOP12_conf);
 	if (!handle) {
 		h = 0;
 	} else {
-
-		msg.indexCount = 16;
-		msg.dataCount = 800;
+		msg.indexCount = ATOK_KEYMAP_GROUPS;
+		msg.dataCount = ATOK_KEYMAP_ENTRIES;
 		msg.type = 0;
-		msg.table = 0;
+		msg.table = ATOK_TABLE_KEYMAP;
 		msg.p[0] = stAOP12_keyindex;
 		msg.p[1] = stAOP12_keydata;
-		pAtokCommunicate(178, handle, &msg);
+		pAtokCommunicate(ATOK_FN_TABLE, handle, &msg);
 
 		msg.type = 0;
-		msg.table = 2;
+		msg.table = ATOK_TABLE_ROMAJI;
 		msg.p[0] = &stAOP12_romainfo.count;
 		msg.p[1] = &stAOP12_romainfo.unk_04;
-		msg.p[2] = stAOP12_romainfo.w;
+		msg.p[2] = stAOP12_romainfo.index;
 		msg.p[3] = stAOP12_romainfo.ent;
-		msg.p[4] = stAOP12_romainfo.tail;
-		pAtokCommunicate(178, handle, &msg);
+		msg.p[4] = stAOP12_romainfo.text;
+		pAtokCommunicate(ATOK_FN_TABLE, handle, &msg);
 		h = handle;
 	}
 	g_atokHandle = h;
 	if (g_atokHandle) {
 		atok_preeditcurpos = 0;
 		atok_havepreedit = 0;
-		fepmain_setpreedit(0, localbuf, localbuf);
+		fepmain_setpreedit(0, empty, empty);
 		atok_set_inputmode(1, 1);
 		atok_set_kanamode(0);
 		return 1;

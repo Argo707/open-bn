@@ -10,6 +10,8 @@
 #include <unistd.h>
 
 #include <string.h>
+#include <linux/ps2/ee.h>
+#include <linux/ps2/gs.h>
 
 #include "textim_debug.h"
 #include "textim_arg.h"
@@ -17,9 +19,10 @@
 #include "gfx/tim2.h"
 #include "textim_glob.h"
 
-/* The 16 texture files (relative to /opt0/bn/data/skb/tex/), loaded by
- * textimsub_init. */
-static const char *g_texFiles[16] = {
+#define TEX_DIR "/opt0/bn/data/skb/tex/"
+
+/* The texture files, by TEXTIM_TEX_* (relative to TEX_DIR), loaded by textimsub_init. */
+static const char *g_texFiles[TEXTIM_TEX_COUNT] = {
 	"skb/skbBG.tm2",
 	"skb/skbBtn.tm2",
 	"skb/skbKey.tm2",
@@ -40,57 +43,95 @@ static const char *g_texFiles[16] = {
 
 /* TIM2 pixel type to GS format (see TIM2_FORMAT), indexed by type - 1. */
 static TIM2_FORMAT g_tim2Fmt[6] = {
-	{ 2, 2, 1 },
-	{ 1, 3, 1 },
-	{ 0, 4, 1 },
-	{ 0x14, 1, 2 },
-	{ 0x13, 1, 1 },
+	{ PS2_GS_PSMCT16, 2, 1 },
+	{ PS2_GS_PSMCT24, 3, 1 },
+	{ PS2_GS_PSMCT32, 4, 1 },
+	{ PS2_GS_PSMT4, 1, 2 },
+	{ PS2_GS_PSMT8, 1, 1 },
 	{ -1, 0, 0 },
 };
 
-static int g_stateB = 0;
+/* The packets, each a GIF tag (one loop, end of packet) and its registers. Coordinates are 12.4 fixed point,
+ * with the center of the screen at (GS_XY_CENTER, GS_XY_CENTER). */
+#define GS_XY_CENTER 2048
+#define GIFTAG(flg, nreg) PS2_GIFTAG_SET_TOPHALF(1, 1, 0, 0, flg, nreg)
+
+/* A flat sprite: PRIM, RGBAQ and the two corners. */
+#define PANE_GIFTAG GIFTAG(PS2_GIFTAG_FLG_REGLIST, 4)
+#define PANE_REGS                                                                                                    \
+	(PS2_GIFTAG_REGS_PRIM | PS2_GIFTAG_REGS_RGBAQ << 4 | PS2_GIFTAG_REGS_XYZ2 << 8 | PS2_GIFTAG_REGS_XYZ2 << 12)
+#define PANE_PRIM(abe)                                                                                          \
+	PS2_GS_SETREG_PRIM(PS2_GS_PRIM_PRIM_SPRITE, PS2_GS_PRIM_IIP_FLAT, PS2_GS_PRIM_TME_OFF, PS2_GS_PRIM_FGE_OFF, \
+	    abe, PS2_GS_PRIM_AA1_OFF, PS2_GS_PRIM_FST_STQ, PS2_GS_PRIM_CTXT_CONTEXT1, PS2_GS_PRIM_FIX_NOFIXDDA)
+
+/* A Gouraud triangle strip of four vertices, two of each color; the eighth register slot is empty. */
+#define GRAD_GIFTAG GIFTAG(PS2_GIFTAG_FLG_REGLIST, 7)
+#define GRAD_REGS                                                                                           \
+	(PS2_GIFTAG_REGS_PRIM | PS2_GIFTAG_REGS_RGBAQ << 4 | PS2_GIFTAG_REGS_XYZ2 << 8 | PS2_GIFTAG_REGS_XYZ2 << 12 \
+	    | PS2_GIFTAG_REGS_RGBAQ << 16 | PS2_GIFTAG_REGS_XYZ2 << 20 | PS2_GIFTAG_REGS_XYZ2 << 24)
+#define GRAD_PRIM                                                                                   \
+	PS2_GS_SETREG_PRIM(PS2_GS_PRIM_PRIM_TRISTRIP, PS2_GS_PRIM_IIP_GOURAUD, PS2_GS_PRIM_TME_OFF, \
+	    PS2_GS_PRIM_FGE_OFF, PS2_GS_PRIM_ABE_ON, PS2_GS_PRIM_AA1_OFF, PS2_GS_PRIM_FST_STQ,      \
+	    PS2_GS_PRIM_CTXT_CONTEXT1, PS2_GS_PRIM_FIX_NOFIXDDA)
+
+/* A textured sprite: PRIM, RGBAQ and a UV and an XYZ2 for each corner. */
+#define SPRITE_GIFTAG GIFTAG(PS2_GIFTAG_FLG_REGLIST, 6)
+#define SPRITE_REGS                                                                                         \
+	(PS2_GIFTAG_REGS_PRIM | PS2_GIFTAG_REGS_RGBAQ << 4 | PS2_GIFTAG_REGS_UV << 8 | PS2_GIFTAG_REGS_XYZ2 << 12 \
+	    | PS2_GIFTAG_REGS_UV << 16 | PS2_GIFTAG_REGS_XYZ2 << 20)
+#define SPRITE_PRIM                                                                                         \
+	PS2_GS_SETREG_PRIM(PS2_GS_PRIM_PRIM_SPRITE, PS2_GS_PRIM_IIP_FLAT, PS2_GS_PRIM_TME_ON, PS2_GS_PRIM_FGE_OFF, \
+	    PS2_GS_PRIM_ABE_ON, PS2_GS_PRIM_AA1_ON, PS2_GS_PRIM_FST_UV, PS2_GS_PRIM_CTXT_CONTEXT1,                 \
+	    PS2_GS_PRIM_FIX_NOFIXDDA)
+
+/* Texture setup: TEXFLUSH, TEX0_1 and TEX1_1, PACKED; each qword also carries the register address. */
+#define TEXTURE_GIFTAG GIFTAG(PS2_GIFTAG_FLG_PACKED, 3)
+#define TEXTURE_REGS (PS2_GIFTAG_REGS_AD | PS2_GIFTAG_REGS_TEX0_1 << 4 | PS2_GIFTAG_REGS_AD << 8)
+
+/* Drawing environment: CLAMP_1, ALPHA_1 and TEST_1, PACKED. */
+#define ENV_GIFTAG GIFTAG(PS2_GIFTAG_FLG_PACKED, 3)
+#define ENV_REGS (PS2_GIFTAG_REGS_CLAMP_1 | PS2_GIFTAG_REGS_AD << 4 | PS2_GIFTAG_REGS_AD << 8)
+
+static int g_curPacketBuf = 0; /* index into g_packetBufs */
 static int g_flushCount = 0;
-static int g_texHandle = -1;             /* fd of the raw symbol file */
-static volatile int g_threadStop = 1;        /* stops the service thread */
-static volatile int g_texsymArg = 0;
-static pthread_t g_threadId = -1;          /* service thread id (pthread_join) */
+static int g_symFd = -1;              /* fd of the raw symbol file */
+static volatile int g_threadStop = 1; /* stops the service thread */
+static volatile int g_texsymBase = 0; /* the cache holds the symbols from g_texsymBase - 8 */
+static pthread_t g_threadId = -1;     /* service thread id (pthread_join) */
 
 /* Mutex of the symbol cache. */
 static pthread_mutex_t g_texsymMutex = PTHREAD_MUTEX_INITIALIZER;
 
+static int g_texLoaded[TEXTIM_TEX_COUNT];
+static int g_texRes[TEXTIM_TEX_COUNT]; /* resources of the texture files */
 
-static int g_resHandles[16];
-static int g_resExtra[16];
+static int g_texsymTex; /* resource of the symbol drawn last, -1 for none */
 
+/* Symbol cache, published as a block by the service thread. A symbol is a 304x22 texture at 4 bits per
+ * pixel; skbSym4.raw holds them one after another. */
+#define TEXSYM_CACHE_SIZE 24
+#define TEXSYM_WIDTH 304
+#define TEXSYM_HEIGHT 22
 
-static int g_texsymTex;
-
-
-/*
- * GS/GIF packet building: g_flushCount counts queued qwords (flushed at
- * 512), g_packetCursor is the write cursor in bytes (64 per packet).
- */
-
-
-/* Symbol cache, published as a block by the service thread. */
 typedef struct {
-	int key[24];
+	int key[TEXSYM_CACHE_SIZE];
 } TexsymKeys;
 typedef struct {
-	unsigned char pix[3344];
-} TexsymPix;  /* 304x22 at 4 bpp */
+	unsigned char pix[TEXSYM_WIDTH * TEXSYM_HEIGHT / 2];
+} TexsymPix;
 typedef struct {
-	TexsymPix pix[24];
+	TexsymPix pix[TEXSYM_CACHE_SIZE];
 } TexsymTab;
 static TexsymKeys g_texsymKey;
 static TexsymTab g_texsymData;
 
-static int g_packetBufs[2]; /* indexed by a boolean */
-static int g_packetCursor;          /* packet write cursor, in bytes */
+/* Packet buffers, used in turn one per frame: g_flushCount counts the qwords queued since g_packetStart
+ * (flushed at 512), g_packetCursor is the write cursor. */
+static int g_packetBufs[2];
+static int g_packetCursor;
 static int g_packetStart;
-static int g_symFileSize;                /* count read from the resource */
-static unsigned char g_alphaPalette[16][4]; /* alpha LUT, 16 levels (R = G = B = 255, A = i * 8) */
-
+static int g_symFileSize;
+static unsigned char g_alphaPalette[16][4]; /* CLUT of the symbols: white, alpha i * 8 */
 
 static __inline__ float textimsub_scale_x(void)
 {
@@ -114,7 +155,7 @@ static __inline__ int tim2_psm(int type)
 	return g_tim2Fmt[type - 1].psm;
 }
 
-/* Same as textimsub_tim2, inlined in textimsub_init. */
+/* Same as textimsub_tim2, for textimsub_init. */
 static __inline__ int textimsub_load_tim2(const char *path)
 {
 	int fd, size, r;
@@ -139,8 +180,7 @@ err:
 	return r;
 }
 
-/* Body of textimsub_flush, inlined in reserve (when full) and at the start
- * of tex_use/tex_dir/texsym_use. */
+/* Same as textimsub_flush: used by textimsub_reserve when the queue is full and before a texture change. */
 static __inline__ void textimsub_flush_now(void)
 {
 	int n = g_flushCount;
@@ -194,7 +234,7 @@ int textimsub_parsetim2(void *buf)
 		goto err;
 	p = (TIM2_PIC_HEAD *)((unsigned char *)buf + (fh->formatId == 1 ? 128 : 16));
 	type = p->imageType;
-	if (type >= 6)
+	if (type > TIM2_IDTEX8)
 		goto err;
 	if (type == 0)
 		goto err;
@@ -203,7 +243,7 @@ int textimsub_parsetim2(void *buf)
 	pixel = (unsigned char *)p + p->headerSize;
 	w = p->width;
 	h = p->height;
-	if (type != 4 && type != 5) {
+	if (type != TIM2_IDTEX4 && type != TIM2_IDTEX8) {
 		clut = 0;
 		clutFmt = -1;
 	} else {
@@ -218,11 +258,9 @@ err:
 	return -1;
 }
 
-/* Service thread: keeps the cache of the 24 textured symbols starting at
- * g_texsymArg - 8 ready. Each round, under the mutex, loads one symbol (from
- * the previous cache if present, otherwise by mapping its page of the raw
- * file) and publishes the local cache as a block when it is full. Stops when
- * g_threadStop is 1. */
+/* Service thread: keeps the cache of the symbols from g_texsymBase - 8 ready. Each round, under the mutex,
+ * loads one symbol (from the previous cache if there, otherwise by mapping its pages of the raw file) and
+ * publishes the local cache as a block when it is full. Stops when g_threadStop is set. */
 static void *textimsub_thread(void *arg)
 {
 	struct {
@@ -245,16 +283,16 @@ static void *textimsub_thread(void *arg)
 	n = 0;
 	while (!g_threadStop) {
 		pthread_mutex_lock(&g_texsymMutex);
-		if (lastBase == g_texsymArg && lastArg == g_texsymArg) {
+		if (lastBase == g_texsymBase && lastArg == g_texsymBase) {
 			pthread_mutex_unlock(&g_texsymMutex);
 			usleep(100000);
 			continue;
 		}
-		if (lastBase != g_texsymArg) {
-			lastBase = g_texsymArg;
+		if (lastBase != g_texsymBase) {
+			lastBase = g_texsymBase;
 			n = 0;
 		}
-		sym = g_texsymArg + n - 8;
+		sym = g_texsymBase + n - 8;
 		if ((unsigned int)sym > 480) {
 			TexsymPix *tp;
 
@@ -263,17 +301,17 @@ static void *textimsub_thread(void *arg)
 			memset(tp + n, 0, sizeof(TexsymPix));
 		} else {
 			found = -1;
-			for (i = 0; i < 24; i++)
+			for (i = 0; i < TEXSYM_CACHE_SIZE; i++)
 				if (sym == g_texsymKey.key[i])
 					found = i;
 			if (found < 0) {
 				len = getpagesize() * 3;
 				off = sym * sizeof(TexsymPix);
-				map = mmap(0, len, PROT_READ, MAP_PRIVATE, g_texHandle, off & -getpagesize());
+				map = mmap(0, len, PROT_READ, MAP_PRIVATE, g_symFd, off & -getpagesize());
 				if (map != (void *)-1) {
 					c.keys.key[n] = sym;
 					texsym_copy_page(&c.tab.pix[n], map, off);
-					munmap(map, getpagesize() * 2);
+					munmap(map, getpagesize() * 2); /* NOTE: bug: leaves the third page mapped */
 				}
 			} else {
 				c.keys.key[n] = g_texsymKey.key[found];
@@ -281,10 +319,10 @@ static void *textimsub_thread(void *arg)
 			}
 		}
 		n++;
-		if (n >= 24) {
+		if (n >= TEXSYM_CACHE_SIZE) {
 			g_texsymKey = c.keys;
 			g_texsymData = c.tab;
-			lastArg = g_texsymArg;
+			lastArg = g_texsymBase;
 		}
 		pthread_mutex_unlock(&g_texsymMutex);
 	}
@@ -309,35 +347,35 @@ int textimsub_init(void)
 			return 0;
 		}
 	}
-	for (i = 0; i < 24; i++)
+	for (i = 0; i < TEXSYM_CACHE_SIZE; i++)
 		g_texsymKey.key[i] = -1;
 
 	for (i = 0; i < sizeof(g_texFiles) / sizeof(g_texFiles[0]); i++) {
-		memcpy(buf, "/opt0/bn/data/skb/tex/", 23);
+		memcpy(buf, TEX_DIR, sizeof(TEX_DIR));
 		strcat(buf, g_texFiles[i]);
-		if (g_resHandles[i] == 0) {
+		if (g_texLoaded[i] == 0) {
 			r = textimsub_load_tim2(buf);
-			g_resExtra[i] = r;
+			g_texRes[i] = r;
 			if (r < 0)
 				return 0;
-			g_resHandles[i] = 1;
+			g_texLoaded[i] = 1;
 		}
 	}
 
-	memcpy(buf, "/opt0/bn/data/skb/tex/", 23);
+	memcpy(buf, TEX_DIR, sizeof(TEX_DIR));
 	strcat(buf, "skb/skbSym4.raw");
 	/* Same as textimsub_raw_sym, with buf for the path. */
-	if (g_texHandle >= 0)
+	if (g_symFd >= 0)
 		goto sym_pal;
-	g_texHandle = open(buf, O_RDONLY);
-	if (g_texHandle < 0) {
+	g_symFd = open(buf, O_RDONLY);
+	if (g_symFd < 0) {
 		ok = 0;
 		goto sym_done;
 	}
-	g_symFileSize = lseek(g_texHandle, 0, SEEK_END);
-	lseek(g_texHandle, 0, SEEK_SET);
+	g_symFileSize = lseek(g_symFd, 0, SEEK_END);
+	lseek(g_symFd, 0, SEEK_SET);
 	if (g_symFileSize <= 0) {
-		close(g_texHandle);
+		close(g_symFd);
 		ok = 0;
 		goto sym_done;
 	}
@@ -357,7 +395,7 @@ sym_done:
 	if (ok == 0)
 		return 0;
 
-	g_stateB = 0;
+	g_curPacketBuf = 0;
 	g_flushCount = 0;
 	g_packetCursor = g_packetBufs[0];
 	g_packetStart = g_packetBufs[0];
@@ -367,18 +405,18 @@ sym_done:
 		return 0;
 	pthread_attr_getschedpolicy(&attr, &policy);
 	pthread_attr_getschedparam(&attr, &param);
-	if (pthread_attr_setschedpolicy(&attr, 1) == 0) {
-		pmax = sched_get_priority_max(1);
+	if (pthread_attr_setschedpolicy(&attr, SCHED_FIFO) == 0) {
+		pmax = sched_get_priority_max(SCHED_FIFO);
 		if (pmax != -1) {
 			param.sched_priority = pmax;
 			if (pthread_attr_setschedparam(&attr, &param))
 				return -1;
 		}
-		if (pthread_attr_setinheritsched(&attr, 1))
+		if (pthread_attr_setinheritsched(&attr, PTHREAD_EXPLICIT_SCHED))
 			return -1;
 	}
 	g_texsymTex = -1;
-	g_texsymArg = 0;
+	g_texsymBase = 0;
 	g_threadStop = 1;
 	if (pthread_create(&g_threadId, &attr, textimsub_thread, 0))
 		return -1;
@@ -387,82 +425,73 @@ sym_done:
 	return 1;
 }
 
-/* Full-screen black sprite (PRIM 6 = sprite, RGBAQ 0x80000000 = black with
- * alpha 0x80, two XYZ2). GIFtag REGLIST (FLG 1) NREG 4, REGS 0x5510 =
- * PRIM/RGBAQ/XYZ2/XYZ2. Coordinates are 12.4, packed into 64 bits: X in bits
- * 0-15, Y in bits 16-31. */
+/* Black sprite over the usable width and, centered, the usable height less 120 lines. */
 void textimsub_black(void)
 {
 	unsigned long long *p;
 	int x0, y0, x1, y1;
 
-	x0 = (2048 - (TextIM_arg.screen.maxX >> 1)) << 4;
-	y0 = (2048 - ((TextIM_arg.screen.maxY - 120) >> (skb_interlace + 1))) << 4;
+	x0 = (GS_XY_CENTER - (TextIM_arg.screen.maxX >> 1)) << 4;
+	y0 = (GS_XY_CENTER - ((TextIM_arg.screen.maxY - 120) >> (skb_interlace + 1))) << 4;
 	textimsub_reserve(&p, 3);
-	*p++ = 0x4400000000008001ULL;
-	*p++ = 0x5510;
-	*p++ = 6;
-	*p++ = 0x80000000;
+	*p++ = PANE_GIFTAG;
+	*p++ = PANE_REGS;
+	*p++ = PANE_PRIM(PS2_GS_PRIM_ABE_OFF);
+	*p++ = 0x80000000; /* black, opaque */
 	*p++ = (unsigned long long)x0 | ((unsigned long long)y0 << 16);
 	x1 = x0 + (TextIM_arg.screen.maxX << 4);
 	y1 = y0 + (((TextIM_arg.screen.maxY - 120) << 4) >> skb_interlace);
 	*p++ = (unsigned long long)x1 | ((unsigned long long)y1 << 16);
 }
 
-/* Filled rectangle (sprite with ABE: PRIM 0x46) of colour `color` in the
- * logical frame. Absolute coordinates start from the screen centre (2048)
- * minus half the usable area, in 12.4. */
+/* Blended rectangle of color `color`, in pixels from the top left corner of the usable screen. */
 void textimsub_pane(unsigned int color, int x, int y, int w, int h)
 {
 	unsigned long long *p;
 	int x0, y0;
 
-	x0 = (2048 - (TextIM_arg.screen.maxX >> 1)) << 4;
-	y0 = (2048 - (TextIM_arg.screen.maxY >> (skb_interlace + 1))) << 4;
+	x0 = (GS_XY_CENTER - (TextIM_arg.screen.maxX >> 1)) << 4;
+	y0 = (GS_XY_CENTER - (TextIM_arg.screen.maxY >> (skb_interlace + 1))) << 4;
 	textimsub_reserve(&p, 3);
-	*p++ = 0x4400000000008001ULL;
-	*p++ = 0x5510;
-	*p++ = 70;
+	*p++ = PANE_GIFTAG;
+	*p++ = PANE_REGS;
+	*p++ = PANE_PRIM(PS2_GS_PRIM_ABE_ON);
 	*p++ = color;
 	*p++ = (unsigned long long)(x0 + (x << 4)) | ((unsigned long long)(y0 + (y << 4)) << 16);
 	*p++ = (unsigned long long)(x0 + ((x + w) << 4))
 	    | ((unsigned long long)(y0 + ((y + h) << (skb_interlace + 4))) << 16);
 }
 
-/* Like textimsub_pane with coordinates already in 12.4 (sixteenths): no
- * `<< 4` on the offsets, and the interlace correction of the second vertex is
- * a right shift by skb_interlace instead of a left shift by skb_interlace+4. */
+/* Like textimsub_pane, in sixteenths of a pixel; the bottom edge is divided by the interlace factor, where
+ * textimsub_pane multiplies it. */
 void textimsub_pane16(unsigned int color, int x, int y, int w, int h)
 {
 	unsigned long long *p;
 	int x0, y0;
 
-	x0 = (2048 - (TextIM_arg.screen.maxX >> 1)) << 4;
-	y0 = (2048 - (TextIM_arg.screen.maxY >> (skb_interlace + 1))) << 4;
+	x0 = (GS_XY_CENTER - (TextIM_arg.screen.maxX >> 1)) << 4;
+	y0 = (GS_XY_CENTER - (TextIM_arg.screen.maxY >> (skb_interlace + 1))) << 4;
 	textimsub_reserve(&p, 3);
-	*p++ = 0x4400000000008001ULL;
-	*p++ = 0x5510;
-	*p++ = 70;
+	*p++ = PANE_GIFTAG;
+	*p++ = PANE_REGS;
+	*p++ = PANE_PRIM(PS2_GS_PRIM_ABE_ON);
 	*p++ = color;
 	*p++ = (unsigned long long)(x0 + x) | ((unsigned long long)(y0 + y) << 16);
 	*p++ = (unsigned long long)(x0 + (x + w)) | ((unsigned long long)(y0 + ((y + h) >> skb_interlace)) << 16);
 }
 
-/* Vertical gradient rectangle: PRIM 0x4C (triangle strip, Gouraud, ABE),
- * GIFtag REGLIST NREG 7 with REGS 0x05515510 =
- * PRIM,RGBAQ,XYZ2,XYZ2,RGBAQ,XYZ2,XYZ2: two strips, colour c0 at the top and
- * c1 at the bottom. Five qwords, the last entry a zero NOP. */
+/* Vertical gradient rectangle, color c0 at the top and c1 at the bottom, placed as textimsub_pane. */
 void textimsub_grad(unsigned int c0, unsigned int c1, int x, int y, int w, int h)
 {
 	unsigned long long *p;
 	int x0, y0;
 
-	x0 = (2048 - (TextIM_arg.screen.maxX >> 1)) << 4;
-	y0 = (2048 - (TextIM_arg.screen.maxY >> (skb_interlace + 1))) << 4;
+	x0 = (GS_XY_CENTER - (TextIM_arg.screen.maxX >> 1)) << 4;
+	y0 = (GS_XY_CENTER - (TextIM_arg.screen.maxY >> (skb_interlace + 1))) << 4;
 	textimsub_reserve(&p, 5);
-	*p++ = 0x7400000000008001ULL;
-	*p++ = 0x05515510;
-	*p++ = 76;
+	*p++ = GRAD_GIFTAG;
+	*p++ = GRAD_REGS;
+	*p++ = GRAD_PRIM;
 	*p++ = c0;
 	*p++ = (unsigned long long)(x0 + (x << 4)) | ((unsigned long long)(y0 + (y << 4)) << 16);
 	*p++ = (unsigned long long)(x0 + ((x + w) << 4)) | ((unsigned long long)(y0 + (y << 4)) << 16);
@@ -474,20 +503,18 @@ void textimsub_grad(unsigned int c0, unsigned int c1, int x, int y, int w, int h
 	*p++ = 0;
 }
 
-/* Textured sprite: PRIM 0x1D6 (sprite + TME + ABE + AA1 + FST), GIFtag
- * REGLIST NREG 6, REGS = PRIM,RGBAQ,UV,XYZ2,UV,XYZ2. UVs are
- * zero-extended u16, XYZ sign-extended ints. */
+/* Textured sprite of the current texture at dst, in 12.4 fixed point. */
 void textimsub_tex_dir(unsigned int color, TexSprite *dst, const TexUv *uv, const TexSprite *src)
 {
 	unsigned long long *p;
 	int x0, y0;
 
-	x0 = (2048 - (TextIM_arg.screen.maxX >> 1)) << 4;
-	y0 = (2048 - (TextIM_arg.screen.maxY >> (skb_interlace + 1))) << 4;
+	x0 = (GS_XY_CENTER - (TextIM_arg.screen.maxX >> 1)) << 4;
+	y0 = (GS_XY_CENTER - (TextIM_arg.screen.maxY >> (skb_interlace + 1))) << 4;
 	textimsub_reserve(&p, 4);
-	*p++ = 0x6400000000008001ULL;
-	*p++ = 0x00535310;
-	*p++ = 470;
+	*p++ = SPRITE_GIFTAG;
+	*p++ = SPRITE_REGS;
+	*p++ = SPRITE_PRIM;
 	*p++ = color;
 	*p++ = (unsigned long long)uv->u | ((unsigned long long)uv->v << 16);
 	*p++ = (unsigned long long)(x0 + dst->x) | ((unsigned long long)(y0 + (dst->y >> skb_interlace)) << 16);
@@ -523,31 +550,28 @@ int textimsub_mousecheck_opt(int baseX, int baseY, const TexSprite *src)
 	return mx >= s.x && mx < s.x + s.w && my >= s.y && my < s.y + s.h;
 }
 
-/* Installs texture idx as the current source. PACKED packet (FLG 0) NREG 3,
- * REGS 0xE6E: TEXFLUSH, TEX0_1 (64-bit value computed by fn36 into a local
- * buffer) and TEX1_1. The flush first is unconditional: the texture register
- * cannot change in the middle of the queued packets. */
+/* Makes texture file idx (TEXTIM_TEX_*) the current texture. The queued packets are sent first, as they may
+ * use the previous one. */
 void textimsub_tex_use(int idx)
 {
 	unsigned long long tex0;
 	unsigned long long *p;
 
 	textimsub_flush_now();
-	TextIM_arg.texUse(g_resExtra[idx], &tex0);
+	TextIM_arg.texUse(g_texRes[idx], &tex0);
 	textimsub_reserve(&p, 4);
-	*p++ = 0x3000000000008001ULL;
-	*p++ = 3694;
+	*p++ = TEXTURE_GIFTAG;
+	*p++ = TEXTURE_REGS;
 	*p++ = 0;
-	*p++ = 63;
+	*p++ = PS2_GS_TEXFLUSH;
 	*p++ = tex0;
-	*p++ = 6;
+	*p++ = PS2_GS_TEX0_1;
 	*p++ = 0;
-	*p++ = 20;
+	*p++ = PS2_GS_TEX1_1;
 }
 
-/* Looks up symbol sym in the table, registers its texture and installs it as
- * the current source (same packet as textimsub_tex_use). Returns 1 if it drew,
- * 0 if the mutex is busy or the symbol is missing. */
+/* Makes symbol sym the current texture, as textimsub_tex_use, and moves the cache to base. Returns 0 if the
+ * cache is busy or does not hold the symbol. */
 int textimsub_texsym_use(int sym, int base)
 {
 	unsigned long long tex0;
@@ -559,13 +583,14 @@ int textimsub_texsym_use(int sym, int base)
 		if (pthread_mutex_trylock(&g_texsymMutex))
 			return 0;
 	}
-	g_texsymArg = base;
+	g_texsymBase = base;
 	if (g_texsymTex >= 0)
 		TextIM_arg.texRelease(g_texsymTex);
 	g_texsymTex = -1;
-	for (i = 0; i < 24; i++) {
+	for (i = 0; i < TEXSYM_CACHE_SIZE; i++) {
 		if (g_texsymKey.key[i] == sym)
-			g_texsymTex = TextIM_arg.setImage(304, 22, 20, 0, g_texsymData.pix[i].pix, g_alphaPalette);
+			g_texsymTex = TextIM_arg.setImage(TEXSYM_WIDTH, TEXSYM_HEIGHT, PS2_GS_PSMT4, PS2_GS_PSMCT32,
+			    g_texsymData.pix[i].pix, g_alphaPalette);
 	}
 	if (g_texsymTex < 0) {
 		pthread_mutex_unlock(&g_texsymMutex);
@@ -574,32 +599,33 @@ int textimsub_texsym_use(int sym, int base)
 	textimsub_flush_now();
 	TextIM_arg.texUse(g_texsymTex, &tex0);
 	textimsub_reserve(&p, 4);
-	*p++ = 0x3000000000008001ULL;
-	*p++ = 3694;
+	*p++ = TEXTURE_GIFTAG;
+	*p++ = TEXTURE_REGS;
 	*p++ = 0;
-	*p++ = 63;
+	*p++ = PS2_GS_TEXFLUSH;
 	*p++ = tex0;
-	*p++ = 6;
+	*p++ = PS2_GS_TEX0_1;
 	*p++ = 0;
-	*p++ = 20;
+	*p++ = PS2_GS_TEX1_1;
 	pthread_mutex_unlock(&g_texsymMutex);
 	return 1;
 }
 
+/* Starts the frame: repeating textures, alpha blending, and alpha test that skips transparent pixels. */
 void textimsub_exec_1(void)
 {
 	unsigned long long *p;
 
 	textimsub_reserve(&p, 4);
-	/* GIFtag NLOOP 1 EOP 1 NREG 3 REGS 0xEE8, then three A+D entries */
-	textimsub_put(&p, 0x3000000000008001ULL);
-	textimsub_put(&p, 3816);
+	textimsub_put(&p, ENV_GIFTAG);
+	textimsub_put(&p, ENV_REGS);
 	textimsub_put(&p, 0);
-	textimsub_put(&p, 8);
-	textimsub_put(&p, 68);
-	textimsub_put(&p, 66);
-	textimsub_put(&p, 0x3000d);
-	textimsub_put(&p, 71);
+	textimsub_put(&p, PS2_GS_CLAMP_1);
+	textimsub_put(&p,
+	    PS2_GS_SETREG_ALPHA(PS2_GS_ALPHA_A_CS, PS2_GS_ALPHA_B_CD, PS2_GS_ALPHA_C_AS, PS2_GS_ALPHA_D_CD, 0));
+	textimsub_put(&p, PS2_GS_ALPHA_1);
+	textimsub_put(&p, PS2_GS_SETREG_TEST(1, PS2_GS_TEST_ATST_GREATER, 0, 0, 0, 0, 1, PS2_GS_TEST_ZTST_ALWAYS));
+	textimsub_put(&p, PS2_GS_TEST_1);
 }
 
 void textimsub_shutdown(void)
@@ -623,9 +649,9 @@ void textimsub_shutdown(void)
 		g_packetBufs[i] = 0;
 	}
 
-	if (g_texHandle >= 0) {
-		close(g_texHandle);
-		g_texHandle = -1;
+	if (g_symFd >= 0) {
+		close(g_symFd);
+		g_symFd = -1;
 	}
 	pthread_mutex_unlock(&g_texsymMutex);
 }
@@ -635,11 +661,11 @@ void textimsub_shutdown_noreuse(void)
 	unsigned int i;
 
 	pthread_mutex_lock(&g_texsymMutex);
-	for (i = 0; i < 16; i++) {
-		if (g_resHandles[i] != 0 && g_resExtra[i] >= 0)
-			TextIM_arg.texRelease(g_resExtra[i]);
-		g_resExtra[i] = -1;
-		g_resHandles[i] = 0;
+	for (i = 0; i < TEXTIM_TEX_COUNT; i++) {
+		if (g_texLoaded[i] != 0 && g_texRes[i] >= 0)
+			TextIM_arg.texRelease(g_texRes[i]);
+		g_texRes[i] = -1;
+		g_texLoaded[i] = 0;
 	}
 	pthread_mutex_unlock(&g_texsymMutex);
 }
@@ -702,7 +728,7 @@ void textimsub_calc_opt(const TexSprite *src, int *outX, int *outY, int *outX2, 
 }
 
 /* Like mousecheck_opt but with the point given by the caller; also stores in
- * *outDist the squared distance from the centre of the rectangle. */
+ * *outDist the squared distance from the center of the rectangle. */
 int textimsub_poscheck_opt(int baseX, int baseY, const TexSprite *src, int px, int py, int *outDist)
 {
 	TexSprite s;
@@ -750,11 +776,11 @@ void textimsub_exec_2(void)
 	if (n > 0)
 		TextIM_arg.flush(g_packetStart, n);
 
-	old = g_stateB;
+	old = g_curPacketBuf;
 	g_flushCount = 0;
 	b = (old == 0);
 	val = g_packetBufs[b];
-	g_stateB = b;
+	g_curPacketBuf = b;
 	g_packetCursor = val;
 	g_packetStart = val;
 }
@@ -775,7 +801,7 @@ void textimsub_settim2(TIM2_PIC_HEAD *p)
 	fmt = g_tim2Fmt[p->imageType - 1].psm;
 	w = p->width;
 	h = p->height;
-	if (p->imageType != 4 && p->imageType != 5) {
+	if (p->imageType != TIM2_IDTEX4 && p->imageType != TIM2_IDTEX8) {
 		clut = 0;
 		clutFmt = -1;
 	} else {
@@ -817,17 +843,17 @@ int textimsub_raw_sym(const char *path)
 	unsigned char *p;
 	unsigned char c;
 
-	h = g_texHandle;
+	h = g_symFd;
 	if (h < 0) {
 		h = open(path, O_RDONLY);
-		g_texHandle = h;
+		g_symFd = h;
 		if (h < 0)
 			return 0;
 		cnt = lseek(h, 0, SEEK_END);
 		g_symFileSize = cnt;
-		lseek(g_texHandle, 0, SEEK_SET);
+		lseek(g_symFd, 0, SEEK_SET);
 		if (g_symFileSize <= 0) {
-			close(g_texHandle);
+			close(g_symFd);
 			return 0;
 		}
 	}

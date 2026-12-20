@@ -6,6 +6,7 @@
 
 #include "textim_debug.h"
 #include <string.h>
+#include <linux/keyboard.h>
 #include "textim_glob.h"
 #include "textimsub.h"
 #include "gfx/pltm.h"
@@ -18,41 +19,48 @@
 #include "tfont.h"
 #include "unicode.h"
 
+#define FEP_PREEDIT_MAX 512  /* characters of the preedit */
+#define FEP_LINE_MAX 384     /* characters of the drawn line */
 
-/* conversion running */
-static int g_runningConvert = 0;
-static int g_flagLock = 0;   /* cursor blink counter */
-static unsigned int g_preeditAttr[4] = { 0x80808080, 0x80808080, 0x80808080,
-	0x80808080 };   /* tfont_drawstr attributes */
-static unsigned short g_modifierKey = 0;  /* modifier key state (shift/ctrl) */
-/* input mode -> atok submode */
+/* Size of the preedit characters: the line height less a margin. */
+#define FEP_CHAR_SIZE (fepmain_rect.h - 4)
+
+/* Preedit attributes of the engine: bn tells only these two classes apart. In fepmain_drawpreedit the
+ * other values choose the colors, and 0 and 2 also where the candidate list opens. */
+#define FEP_ATTR_CONVERTING(a) ((a) == 1 || (a) == 3 || (a) == 9)  /* being converted */
+#define FEP_ATTR_CURSOR(a) ((a) == 5 || (a) == 7)                    /* at the cursor */
+
+static int g_runningConvert = 0;  /* part of the preedit is being converted */
+static int g_blinkCount = 0;      /* cursor blink */
+static unsigned int g_textAttr[4] = { 0x80808080, 0x80808080, 0x80808080, 0x80808080 };  /* of tfont_drawstr */
+static unsigned short g_modifierKey = 0;  /* FEP_KEY_SHIFT, FEP_KEY_CTRL and FEP_KEY_ALT of the last key */
+/* Engine submode of each input mode, by fepbar mode + 1. */
 int ict_conv_table[14] = { 0, 1, 2, 4, 3, 5, 6, 7, 9, 8, 10, 11, 12, 13 };
 /* Height the line was last drawn with: if it changes the string is
  * rebuilt even when the characters are the same. */
 static int g_drawnHeight = -1;  /* -1 = never drawn */
 
-int fepmain_alpha[2];               /* indexed by fepmain_txtchangealpha */
-/* nonzero: the mode switch keys are locked */
-int fepmain_lockmode;
+int fepmain_alpha[2];  /* indexed by fepmain_txtchangealpha */
+int fepmain_lockmode;  /* nonzero: the mode switch keys are locked */
 FepRect fepmain_rect;
-static int g_field1232;
-static int g_field1236;
+static int g_unused1;  /* unused, but part of the layout */
+static int g_unused2;  /* unused, but part of the layout */
 static int g_drawSelStart;
 static int g_drawSelEnd;
-static int g_drawSelFlag;
+static int g_drawShowCursor;
 static int g_drawLen;
-static int g_scrollPos;      /* first preedit character drawn */
-static unsigned short g_drawChars[512];       /* preedit snapshot taken for drawing */
-static unsigned short g_drawAttrs[512];
-static int g_drawWidths[512];
+static int g_scrollPos;  /* first preedit character drawn */
+static unsigned short g_drawChars[FEP_PREEDIT_MAX];  /* preedit snapshot taken for drawing */
+static unsigned short g_drawAttrs[FEP_PREEDIT_MAX];
+static int g_drawWidths[FEP_PREEDIT_MAX];
 static int g_selStart;
 static int g_selEnd;
-static int g_selFlag;
+static int g_showCursor;
 static int g_preeditLen;
-static unsigned short g_preeditChars[512];   /* preedit: UCS-2 characters */
-static unsigned short g_preeditAttrs[512];   /* preedit: attributes */
-static int g_preeditWidths[512];              /* preedit: widths, 1/16 pixel */
-static int g_commitLen;
+static unsigned short g_preeditChars[FEP_PREEDIT_MAX];  /* preedit: UCS-2 characters */
+static unsigned short g_preeditAttrs[FEP_PREEDIT_MAX];  /* preedit: attributes */
+static int g_preeditWidths[FEP_PREEDIT_MAX];            /* preedit: widths, 1/16 pixel */
+static int g_commitLen;  /* unused, but part of the layout */
 static unsigned short g_commitBuf[256];
 static int g_skbModeFlags, g_skbLayout;
 static TextIM_ReturnMessage_t g_commitMsg;
@@ -62,46 +70,40 @@ static FepRect g_fieldRect;
 static int g_drawReady;
 static int g_softkbdFixInputA, g_softkbdFixInputB;
 static struct PLTM_String g_fontStrTable[1];
-static unsigned short g_drawUcs2[384];   /* the line to draw */
-static unsigned short g_drawnUcs2[384];  /* the line last drawn */
-
+static unsigned short g_drawUcs2[FEP_LINE_MAX];   /* the line to draw */
+static unsigned short g_drawnUcs2[FEP_LINE_MAX];  /* the line last drawn */
 
 static void fepmain_drawpreedit(void);
 
 /* Closes the current background run and opens one of color (a, b). */
-#define FEP_RUN(a, b)                                                       \
-    if (c0 != (a) || c1 != (b)) {                                           \
-        if (c0 != 0 || c1 != 0)                                             \
-            textimsub_grad(c0, c1, runX >> 4, g_lineY,                 \
-                           (x - runX + 1) >> 4, fepmain_rect.h);              \
-        runX = x;                                                           \
-        c0 = (a);                                                           \
-        c1 = (b);                                                           \
-    }
+#define FEP_RUN(a, b) \
+	if (c0 != (a) || c1 != (b)) { \
+		if (c0 != 0 || c1 != 0) \
+			textimsub_grad(c0, c1, runX >> 4, g_lineY, (x - runX + 1) >> 4, fepmain_rect.h); \
+		runX = x; \
+		c0 = (a); \
+		c1 = (b); \
+	}
 
-/* Underlines from ulX to x. */
-#define FEP_UNDERLINE()                                                     \
-    if (ulX >= 0) {                                                         \
-        if (g_runningConvert) {                                                   \
-            textimsub_pane16(0x80fa8c50, ulX,                               \
-                             (g_lineY + fepmain_rect.h - 2) << 4,        \
-                             x - ulX + 1, 32);                              \
-        } else {                                                            \
-            while (ulX < x) {                                               \
-                textimsub_pane16(0x80fa8c50, ulX,                           \
-                                 (g_lineY + fepmain_rect.h - 2) << 4,    \
-                                 ((fepmain_rect.h - 4) / 6) << 4, 32);        \
-                ulX += ((fepmain_rect.h - 4) / 3) << 4;                       \
-            }                                                               \
-        }                                                                   \
-        ulX = -1;                                                           \
-    }
+/* Underlines from ulX to x: solid while converting, dashed otherwise. */
+#define FEP_UNDERLINE() \
+	if (ulX >= 0) { \
+		if (g_runningConvert) { \
+			textimsub_pane16(0x80fa8c50, ulX, (g_lineY + fepmain_rect.h - 2) << 4, x - ulX + 1, 32); \
+		} else { \
+			while (ulX < x) { \
+				textimsub_pane16(0x80fa8c50, ulX, (g_lineY + fepmain_rect.h - 2) << 4, \
+				    (FEP_CHAR_SIZE / 6) << 4, 32); \
+				ulX += (FEP_CHAR_SIZE / 3) << 4; \
+			} \
+		} \
+		ulX = -1; \
+	}
 
-/* SkbCodeList tables (textim_glob.h): key = seq[i][0], seq[i][1] == 0 for a single character. */
 static __inline__ int fepmain_textwidth(int from, int to);
 static __inline__ int fepmain_fitcount(int *over);
 static __inline__ int fepmain_visiblecount(void);
-static void fepmain_clipline(int flag);
+static void fepmain_clipline(int rebuild);
 #include "fepmain.h"
 
 /* Width, in 1/16 pixel, of the snapshot characters [from, to). */
@@ -153,9 +155,8 @@ static __inline__ int fepmain_visiblecount(void)
 	return n;
 }
 
-/* Routes a key: (code & 0x1FF) == 283 without a preedit and
- * (code & 0x5FF) == 1293 go to fepmain_recvkey (1293 empties an existing
- * preedit with FEP_KEY_ENTER instead), everything else goes to the engine. */
+/* Sends a key to the engine. Escape without a preedit and Shift+Enter go to fepmain_recvkey
+ * instead, but Shift+Enter on a preedit commits it with Enter. */
 __inline__ int fepmain_sendkey(int code)
 {
 	int m;
@@ -163,13 +164,13 @@ __inline__ int fepmain_sendkey(int code)
 	if (code == 0)
 		return 1;
 
-	m = code & 0x1ff;
+	m = code & FEP_KEY_CODE_MASK;
 	if (m == FEP_KEY_ESCAPE) {
 		if (!fepmain_havepreedit())
 			return fepmain_recvkey(code);
 	}
 
-	m = code & 0x5ff;
+	m = code & (FEP_KEY_SHIFT | FEP_KEY_CODE_MASK);
 	if (m == (FEP_KEY_SHIFT | FEP_KEY_ENTER)) {
 		if (fepmain_havepreedit()) {
 			while (fepmain_havepreedit())
@@ -179,10 +180,10 @@ __inline__ int fepmain_sendkey(int code)
 		return fepmain_recvkey(code);
 	}
 
-	if (code == 0xfff7)
+	if (code == CONKBD_KEY_CTRL_AT)
 		code = FEP_KEY_CTRL;
 
-	return atok_sendmsg(0, code & 0xffff);
+	return atok_sendmsg(ATOK_SEND_KEY, code & 0xffff);
 }
 
 __inline__ int fepmain_senducs2(int code)
@@ -190,7 +191,7 @@ __inline__ int fepmain_senducs2(int code)
 	int c = code & 0xffff;
 	if (c == 0)
 		return 1;
-	return atok_sendmsg(1, c);
+	return atok_sendmsg(ATOK_SEND_UCS2, c);
 }
 
 /* Clears the state, sets the default rectangles and alphas, initializes
@@ -200,8 +201,8 @@ int fepmain_init(int mode, int speed)
 {
 	fepmain_clearstate_modifierkey();
 
-	g_field1232 = 100;
-	g_field1236 = 200;
+	g_unused1 = 100;
+	g_unused2 = 200;
 	fepmain_lockmode = 0;
 	g_softkbdFixInputA = 0;
 	g_softkbdFixInputB = 0;
@@ -209,7 +210,7 @@ int fepmain_init(int mode, int speed)
 	g_skbLayout = 0;
 	g_drawReady = 0;
 	g_runningConvert = 0;
-	g_flagLock = 0;
+	g_blinkCount = 0;
 	g_lineX = 128;
 	g_lineY = 64;
 
@@ -226,14 +227,14 @@ int fepmain_init(int mode, int speed)
 	fepmain_alpha[0] = 128;
 	fepmain_alpha[1] = 128;
 
-	memset(g_drawUcs2, 0, 768);
-	memset(g_drawnUcs2, 0, 768);
-	memset(g_preeditChars, 0, 1024);
-	memset(g_preeditAttrs, 0, 1024);
-	memset(g_preeditWidths, 0, 2048);
-	memset(g_drawChars, 0, 1024);
-	memset(g_drawAttrs, 0, 1024);
-	memset(g_drawWidths, 0, 2048);
+	memset(g_drawUcs2, 0, sizeof(g_drawUcs2));
+	memset(g_drawnUcs2, 0, sizeof(g_drawnUcs2));
+	memset(g_preeditChars, 0, sizeof(g_preeditChars));
+	memset(g_preeditAttrs, 0, sizeof(g_preeditAttrs));
+	memset(g_preeditWidths, 0, sizeof(g_preeditWidths));
+	memset(g_drawChars, 0, sizeof(g_drawChars));
+	memset(g_drawAttrs, 0, sizeof(g_drawAttrs));
+	memset(g_drawWidths, 0, sizeof(g_drawWidths));
 
 	if (!atok_init(mode, speed))
 		return 0;
@@ -254,9 +255,9 @@ int fepmain_init(int mode, int speed)
 	return 1;
 }
 
-/* Rebuilds the three preedit arrays (characters, attributes and widths in
- * 1/16: 0.75 for ASCII, 0.5 for half-width katakana, 1.0 for the rest) and
- * the highlighted segment g_selStart..g_selEnd. */
+/* Rebuilds the three preedit arrays (characters, attributes and widths in 1/16 pixel: 0.75
+ * of FEP_CHAR_SIZE for ASCII, 0.5 for half-width katakana, 1.0 for the rest) and the
+ * selection g_selStart..g_selEnd: the characters being converted, or the cursor. */
 int fepmain_setpreedit(int num, unsigned short *chars, unsigned short *attrs)
 {
 	int i;
@@ -268,24 +269,24 @@ int fepmain_setpreedit(int num, unsigned short *chars, unsigned short *attrs)
 
 	g_selStart = -1;
 	g_selEnd = -1;
-	g_selFlag = 0;
-	memset(g_preeditChars, 0, 1024);
-	memset(g_preeditAttrs, 0, 1024);
-	memset(g_preeditWidths, 0, 2048);
+	g_showCursor = 0;
+	memset(g_preeditChars, 0, sizeof(g_preeditChars));
+	memset(g_preeditAttrs, 0, sizeof(g_preeditAttrs));
+	memset(g_preeditWidths, 0, sizeof(g_preeditWidths));
 	g_runningConvert = 0;
 
 	j = 0;
 	for (i = 0; i < num; i++) {
 		unsigned char *p;
 
-		if (attrs[i] == 1 || attrs[i] == 3 || attrs[i] == 9) {
+		if (FEP_ATTR_CONVERTING(attrs[i])) {
 			g_runningConvert = 1;
 			if (g_selStart < 0)
 				g_selStart = j;
 			g_selEnd = j;
 		}
-		if (attrs[i] == 5 || attrs[i] == 7) {
-			g_selFlag = 1;
+		if (FEP_ATTR_CURSOR(attrs[i])) {
+			g_showCursor = 1;
 			if (g_selStart < 0)
 				g_selStart = j;
 			g_selEnd = j;
@@ -297,22 +298,22 @@ int fepmain_setpreedit(int num, unsigned short *chars, unsigned short *attrs)
 				last = j;
 				outCh[j] = chars[i];
 				outAt[j] = attrs[i];
-				outW[j] = (int)((float)(fepmain_rect.h - 4) * 0.75f * 16.0f);
+				outW[j] = (int)((float)FEP_CHAR_SIZE * 0.75f * 16.0f);
 				j++;
 			} else {
 				unsigned int code = p[1] | (p[0] << 8);
 
-				if ((unsigned short)(code + 29024) < 64) {
+				if (EUC_IS_HALF_KANA(code)) {
 					last = j;
 					outCh[j] = chars[i];
 					outAt[j] = attrs[i];
-					outW[j] = (fepmain_rect.h - 4) * 8;
+					outW[j] = FEP_CHAR_SIZE * 8;
 					j++;
 				} else {
 					last = j;
 					outCh[j] = chars[i];
 					outAt[j] = attrs[i];
-					outW[j] = (fepmain_rect.h - 4) * 16;
+					outW[j] = FEP_CHAR_SIZE * 16;
 					j++;
 				}
 			}
@@ -320,7 +321,7 @@ int fepmain_setpreedit(int num, unsigned short *chars, unsigned short *attrs)
 			last = j;
 			outCh[j] = chars[i];
 			outAt[j] = attrs[i];
-			outW[j] = (fepmain_rect.h - 4) * 16;
+			outW[j] = FEP_CHAR_SIZE * 16;
 			j++;
 		}
 		if (p != 0)
@@ -332,9 +333,9 @@ int fepmain_setpreedit(int num, unsigned short *chars, unsigned short *attrs)
 	if (g_selEnd < 0)
 		g_selEnd = g_selStart;
 	if (!g_runningConvert)
-		g_selFlag = 1;
+		g_showCursor = 1;
 	g_preeditLen = j;
-	g_flagLock = 0;
+	g_blinkCount = 0;
 	return 0;
 }
 
@@ -346,7 +347,7 @@ int fepmain_recvkey(int code)
 
 	if (code & 0x100) {
 		int idx = ((code & 0xff) | 0x100) - FEP_KEY_BACKSPACE;
-		if ((unsigned int)idx < 99) {
+		if ((unsigned int)idx < 99) {  /* redundant as written */
 			switch (idx) {
 			case FEP_KEY_BACKSPACE - FEP_KEY_BACKSPACE:
 				local[0] = TEXTIM_CHAR_BACKSPACE;
@@ -404,7 +405,7 @@ int fepmain_recvkey(int code)
 		code &= 0xff;
 		local[0] = (unsigned short)code;
 		if (!((unsigned int)code < 128))
-			local[0] = local[0] + 0xfec0;
+			local[0] = local[0] + 0xfec0;  /* half-width katakana to UCS-2 */
 	}
 
 	if (local[0] == 0)
@@ -415,9 +416,9 @@ int fepmain_recvkey(int code)
 		return 1;
 
 	switch (local[0]) {
-	case 27:
-	case 10:
-	case 133:
+	case TEXTIM_CHAR_ESCAPE:
+	case TEXTIM_CHAR_ENTER:
+	case TEXTIM_CHAR_SHIFT_ENTER:
 		fepmain_clearpreedit();
 		break;
 	}
@@ -433,9 +434,9 @@ int fepmain_recvkey(int code)
 	return 1;
 }
 
-/* Keyboard input: filters the key against inhibitChar/enableChar, builds
- * the modifier mask in g_modifierKey, remaps the PC special keys
- * (0xFFD0..0xFFFF) to internal codes and passes the result on. */
+/* Takes a key of conkbd with the console shift state (KG_* bits): filters it
+ * against inhibitChar/enableChar, keeps the modifiers in g_modifierKey, turns the special
+ * keys (CONKBD_KEY_*) into engine keys and sends the result. */
 int fepmain_sendkey_from_kbd(int code, int mods)
 {
 	unsigned int i;
@@ -447,10 +448,10 @@ int fepmain_sendkey_from_kbd(int code, int mods)
 	if (feplist_checkkey(code))
 		return 1;
 
-	mask = (mods & 1) << 10;
-	if (mods & 4)
+	mask = (mods & (1 << KG_SHIFT)) ? FEP_KEY_SHIFT : 0;
+	if (mods & (1 << KG_CTRL))
 		mask |= FEP_KEY_CTRL;
-	if (mods & 8)
+	if (mods & (1 << KG_ALT))
 		mask |= FEP_KEY_ALT;
 
 	if (inhibitChar != 0) {
@@ -462,7 +463,7 @@ int fepmain_sendkey_from_kbd(int code, int mods)
 		}
 	} else if (enableChar != 0) {
 		ok = 0;
-		if ((unsigned int)code < 32 || code == 127 || (unsigned int)code > 0xffe0) {
+		if ((unsigned int)code < ' ' || code == CONKBD_KEY_DELETE || (unsigned int)code > CONKBD_KEY_F(1)) {
 			ok = 1;
 		} else {
 			for (i = 0; i < enableChar->count; i++) {
@@ -479,11 +480,11 @@ int fepmain_sendkey_from_kbd(int code, int mods)
 	g_modifierKey = mask;
 
 	switch (code) {
-	case 28:
+	case 28:  /* the FS control character */
 		return 1;
-	case 32:
+	case ' ':
 		break;
-	case 127:
+	case CONKBD_KEY_DELETE:
 		code = FEP_KEY_DELETE;
 		break;
 	case CONKBD_KEY_KP_DIVIDE:
@@ -547,24 +548,24 @@ int fepmain_sendkey_from_kbd(int code, int mods)
 	case CONKBD_KEY_INSERT:
 		code = FEP_KEY_INSERT;
 		break;
-	case 0xfff0:
+	case CONKBD_KEY_ZENKAKU:
 		if (fepmain_lockmode)
 			return 1;
 		fepmain_clearpreedit();
 		if (atok_halfchar_flag)
-			atok_set_inputmode(1, 1);
+			atok_set_inputmode(1, 1);  /* hiragana */
 		else
 			atok_set_inputmode(1, 0);
 		break;
-	case 0xfff1:
+	case CONKBD_KEY_MUHENKAN:
 		if (fepmain_lockmode)
 			return 1;
-		code = 363;
+		code = FEP_KEY_MUHENKAN;
 		break;
-	case 0xfff2:
+	case CONKBD_KEY_HENKAN:
 		if (fepmain_lockmode)
 			return 1;
-		code = 352;
+		code = FEP_KEY_HENKAN;
 		break;
 	case CONKBD_KEY_ENTER:
 		code = FEP_KEY_ENTER;
@@ -578,7 +579,7 @@ int fepmain_sendkey_from_kbd(int code, int mods)
 	case CONKBD_KEY_ESCAPE:
 		code = FEP_KEY_ESCAPE;
 		break;
-	case 0xfff7:
+	case CONKBD_KEY_CTRL_AT:
 		break;
 	case CONKBD_KEY_PAGE_UP:
 		code = FEP_KEY_PAGE_UP;
@@ -631,11 +632,11 @@ static void fepmain_clipline(int rebuild)
 	g_drawUcs2[i] = 0;
 	if (!rebuild)
 		return;
-	for (k = 0; k < 384; k++) {
+	for (k = 0; k < FEP_LINE_MAX; k++) {
 		if (g_drawUcs2[k] != g_drawnUcs2[k] || g_drawnHeight != fepmain_rect.h) {
 			tfont_deletestr(g_fontStrTable);
-			tfont_newstr_ucs2_2(g_drawUcs2, i * 2, g_fontStrTable, fepmain_rect.h - 4);
-			memcpy(g_drawnUcs2, g_drawUcs2, 768);
+			tfont_newstr_ucs2_2(g_drawUcs2, i * 2, g_fontStrTable, FEP_CHAR_SIZE);
+			memcpy(g_drawnUcs2, g_drawUcs2, sizeof(g_drawnUcs2));
 			return;
 		}
 		if (g_drawUcs2[k] == 0)
@@ -643,8 +644,9 @@ static void fepmain_clipline(int rebuild)
 	}
 }
 
-/* Takes the preedit snapshot and computes the scroll position g_scrollPos
- * so that the highlighted segment stays inside the drawing width. */
+/* Takes the preedit snapshot and scrolls it so that the selection fits the field. Returns the
+ * scroll offset in *outX and the text size in *outRect; unless keep, the scroll position is
+ * restored and nothing is drawn. */
 void fepmain_makedrawpreedit(int *outX, FepRect *outRect, int keep)
 {
 	int save;
@@ -657,11 +659,11 @@ void fepmain_makedrawpreedit(int *outX, FepRect *outRect, int keep)
 
 	g_drawSelStart = g_selStart;
 	g_drawSelEnd = g_selEnd;
-	g_drawSelFlag = g_selFlag;
+	g_drawShowCursor = g_showCursor;
 	g_drawLen = g_preeditLen;
-	memcpy(g_drawChars, g_preeditChars, 1024);
-	memcpy(g_drawAttrs, g_preeditAttrs, 1024);
-	memcpy(g_drawWidths, g_preeditWidths, 2048);
+	memcpy(g_drawChars, g_preeditChars, sizeof(g_drawChars));
+	memcpy(g_drawAttrs, g_preeditAttrs, sizeof(g_drawAttrs));
+	memcpy(g_drawWidths, g_preeditWidths, sizeof(g_drawWidths));
 
 	if (g_drawLen <= 0) {
 		g_scrollPos = 0;
@@ -675,7 +677,7 @@ void fepmain_makedrawpreedit(int *outX, FepRect *outRect, int keep)
 		save = g_scrollPos;
 		fepmain_clipline(0);
 
-		step = (g_fieldRect.w / (fepmain_rect.h - 4)) / 4;
+		step = (g_fieldRect.w / FEP_CHAR_SIZE) / 4;
 		if (step <= 0)
 			step = 1;
 
@@ -683,9 +685,8 @@ void fepmain_makedrawpreedit(int *outX, FepRect *outRect, int keep)
 		if (!(g_fieldRect.w < (sum >> 4)))
 			g_scrollPos = 0;
 
-		/* Back up until the tail from g_scrollPos fills 3/4 of the width
-                 * without passing g_drawSelStart, then step forward (at most 21
-                 * times) until g_drawSelEnd is visible. */
+		/* Back up until the tail fills 3/4 of the field and covers the selection start,
+		 * then step forward until its end shows. */
 		for (;;) {
 			if (g_scrollPos >= g_drawLen) {
 				g_scrollPos = g_scrollPos - step;
@@ -727,7 +728,7 @@ void fepmain_makedrawpreedit(int *outX, FepRect *outRect, int keep)
 			break;
 		}
 
-		*outX = g_scrollPos * ((fepmain_rect.h - 4) / 2);
+		*outX = g_scrollPos * (FEP_CHAR_SIZE / 2);
 		outRect->x = 0;
 		outRect->y = 0;
 		sum = fepmain_textwidth(0, g_drawLen);
@@ -743,8 +744,8 @@ void fepmain_makedrawpreedit(int *outX, FepRect *outRect, int keep)
 
 /* Draws the clipped preedit: per-attribute gradient backgrounds, the
  * underline of characters not being converted (solid while converting,
- * dashed otherwise), the text, the candidate list and the blinking
- * cursor. */
+ * dashed otherwise), the text and the blinking cursor; moves the
+ * candidate list below the line. */
 static void fepmain_drawpreedit(void)
 {
 	int i;
@@ -774,13 +775,13 @@ static void fepmain_drawpreedit(void)
 		switch (g_drawAttrs[i + g_scrollPos]) {
 		case 1:
 		case 3:
-		case 9:
+		case 9:  /* FEP_ATTR_CONVERTING */
 			FEP_RUN(0x7c753c1a, 0x80fa8c50);
 			if (listX < 0)
 				listX = x >> 4;
 			under = 0;
 			break;
-		case 5:
+		case 5:  /* FEP_ATTR_CURSOR */
 			curX = x >> 4;
 		case 0:
 		case 2:
@@ -788,7 +789,7 @@ static void fepmain_drawpreedit(void)
 			if (listX < 0)
 				listX = x >> 4;
 			break;
-		case 7:
+		case 7:  /* FEP_ATTR_CURSOR */
 			curX = x >> 4;
 		case 6:
 		case 8:
@@ -815,14 +816,14 @@ static void fepmain_drawpreedit(void)
 	FEP_UNDERLINE();
 
 	feplist_move(listX > -1 ? listX : g_lineX, g_lineY, fepmain_rect.w, fepmain_rect.h);
-	if (g_drawSelFlag) {
+	if (g_drawShowCursor) {
 		if (curX < 0)
 			curX = x >> 4;
 	}
 	textimsub_flush();
-	tfont_drawstr(g_lineX, g_lineY + fepmain_rect.h - 5, g_fontStrTable, g_preeditAttr);
-	g_flagLock = (g_flagLock + 1) % 30;
-	if (curX > 0 && g_flagLock < 15) {
+	tfont_drawstr(g_lineX, g_lineY + fepmain_rect.h - 5, g_fontStrTable, g_textAttr);
+	g_blinkCount = (g_blinkCount + 1) % 30;
+	if (curX > 0 && g_blinkCount < 15) {
 		textimsub_grad(0x80ffffff, 0x80ffffff, curX, g_lineY, 1, fepmain_rect.h);
 		textimsub_flush();
 	}
@@ -858,7 +859,7 @@ int fepmain_setkanamode(int mode)
 
 int fepmain_setskbmode(int flags, int layout)
 {
-	int modeBase = 5;
+	int modeBase = FEPBAR_MODE_FIXED;
 	int curLayout;
 
 	if (g_softkbdFixInputA == 0)
@@ -875,15 +876,15 @@ int fepmain_setskbmode(int flags, int layout)
 		break;
 	case SKB_LAYOUT_KATAKANA:
 		if (g_skbModeFlags & SKB_MODE_KANA)
-			fepbar_select_mode(modeBase + 1);
+			fepbar_select_mode(modeBase + FEPBAR_MODE_KATAKANA);
 		else
-			fepbar_select_mode(modeBase | 2);
+			fepbar_select_mode(modeBase + FEPBAR_MODE_HALF_KATAKANA);
 		break;
 	default:
 		if (g_skbModeFlags & SKB_MODE_KANA)
-			fepbar_select_mode(-1);
+			fepbar_select_mode(FEPBAR_MODE_DIRECT);
 		else
-			fepbar_select_mode();
+			fepbar_select_mode();  /* without the mode: it gets FEPBAR_MODE_DIRECT, as above */
 		break;
 	}
 	return 1;
@@ -911,12 +912,12 @@ int fepmain_getsoftkbdfixinput(int *outA, int *outB)
 	return 1;
 }
 
-/* Sends the committed text (code characters from src) back as a message. */
-int fepmain_setcommit(int code, const unsigned short *src)
+/* Sends the committed text (len characters from src) back as a message. */
+int fepmain_setcommit(int len, const unsigned short *src)
 {
-	g_commitLen = code;
-	memcpy(g_commitBuf, src, code * 2);
-	g_commitBuf[code] = 0;
+	g_commitLen = len;
+	memcpy(g_commitBuf, src, len * 2);
+	g_commitBuf[len] = 0;
 	g_commitMsg.type = TEXTIM_RET_TEXT;
 	g_commitMsg.u.text = g_commitBuf;
 	textim_SendBackMessage(&g_commitMsg);
@@ -951,15 +952,16 @@ int fepmain_recvucs2(int code)
 	return 1;
 }
 
-int fepmain_sendkey_string(const int *arr)
+/* Sends a 0-terminated list of UCS-2 characters, one per int. */
+int fepmain_sendkey_string(const int *codes)
 {
-	if (*arr != 0) {
+	if (*codes != 0) {
 		do {
-			unsigned short code = *(const unsigned short *)arr;
+			unsigned short code = *(const unsigned short *)codes;
 			if (code != 0)
-				atok_sendmsg(1, code);
-			arr = (const int *)((const char *)arr + 4);
-		} while (*arr != 0);
+				atok_sendmsg(ATOK_SEND_UCS2, code);
+			codes = (const int *)((const char *)codes + 4);
+		} while (*codes != 0);
 	}
 	return 1;
 }
@@ -976,7 +978,7 @@ int fepmain_havepreedit(void)
 
 void fepmain_clearpreedit(void)
 {
-	atok_sendmsg(2, 0);
+	atok_sendmsg(ATOK_SEND_CLEAR, 0);
 }
 
 /* Returns in out the size of the preedit text (width in out->w, height
@@ -1030,10 +1032,10 @@ int fepmain_exec(void)
 	return 1;
 }
 
-int fepmain_input_mouse(TextIMMouse *m, int ret)
+int fepmain_input_mouse(TextIMMouse *m, int used)
 {
-	ret = feplist_updatemouse(m, ret);
-	return fepbar_updatemouse(m, ret);
+	used = feplist_updatemouse(m, used);
+	return fepbar_updatemouse(m, used);
 }
 
 void fepmain_move(int x, int y, FepRect *line, FepRect *field)

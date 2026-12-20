@@ -9,7 +9,7 @@
 #include "fepbar.h"
 #include "skbbar.h"
 
-/* Mode bar state, also read by fepbar.c. */
+/* The mode bar message, shared by fepbar.c and skbbar.c. */
 TextIM_ReturnMessage_t msg_modebar;
 
 int bar_init(void)

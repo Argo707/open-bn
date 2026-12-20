@@ -23,7 +23,7 @@ int skbmain_setlock(int lock);
 int skbmain_checkshown(void);
 int skbmain_checkshownhelp(void);
 int skbmain_checkpressr1(void);
-void skbmain_move(int x, int y, int flag);
+void skbmain_move(int x, int y, int clamp);
 void skbmain_modebar_next(void);
 void skbmain_modebar_getmode(int *keyboard, int *qwerty);
 void skbmain_abcqwerty(void);
@@ -31,6 +31,6 @@ void skbmain_abcqwerty_2s(int qwerty);
 void skbmain_input_pad(int cur, int press, int repeat, int release, int rep1, int rep2);
 int skbmain_input_mouse(TextIMMouse *m, int used);
 unsigned char skbmain_getinputmode(void);
-void skbmain_skbchangealpha(int index, int alpha);
+void skbmain_skbchangealpha(int layer, int alpha);
 
 #endif

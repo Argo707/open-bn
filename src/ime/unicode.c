@@ -12,10 +12,10 @@
 #include "textim_arg.h"
 #include "unicode.h"
 
-/* Cached iconv handles; -1 means not open. g_cd2 and g_cd3 are reset and
-   closed, but no conversion in this file uses them. */
-static iconv_t g_cd0 = (iconv_t)-1, g_cd1 = (iconv_t)-1, g_cd2 = (iconv_t)-1, g_cd3 = (iconv_t)-1, g_cd4 = (iconv_t)-1,
-               g_cd5 = (iconv_t)-1;
+/* Cached iconv handles, by conversion; -1 means not open. g_cdUnused1 and g_cdUnused2 are
+ * reset and closed, but no conversion uses them. */
+static iconv_t g_cdEucToUcs2 = (iconv_t)-1, g_cdUcs2ToEuc = (iconv_t)-1, g_cdUnused1 = (iconv_t)-1,
+               g_cdUnused2 = (iconv_t)-1, g_cdEucToUtf8 = (iconv_t)-1, g_cdUcs2ToUtf8 = (iconv_t)-1;
 
 static const char g_csUcs2[] = "UCS2";
 static const char g_csEucJp[] = "EUC-JP";
@@ -35,40 +35,40 @@ int unicode_strlen(unsigned short *s)
 
 int unicode_init(void)
 {
-	g_cd0 = (iconv_t)-1;
-	g_cd1 = (iconv_t)-1;
-	g_cd2 = (iconv_t)-1;
-	g_cd3 = (iconv_t)-1;
-	g_cd4 = (iconv_t)-1;
-	g_cd5 = (iconv_t)-1;
+	g_cdEucToUcs2 = (iconv_t)-1;
+	g_cdUcs2ToEuc = (iconv_t)-1;
+	g_cdUnused1 = (iconv_t)-1;
+	g_cdUnused2 = (iconv_t)-1;
+	g_cdEucToUtf8 = (iconv_t)-1;
+	g_cdUcs2ToUtf8 = (iconv_t)-1;
 	return 1;
 }
 
 void unicode_shutdown(void)
 {
-	if (g_cd0 != (iconv_t)-1) {
-		iconv_close(g_cd0);
-		g_cd0 = (iconv_t)-1;
+	if (g_cdEucToUcs2 != (iconv_t)-1) {
+		iconv_close(g_cdEucToUcs2);
+		g_cdEucToUcs2 = (iconv_t)-1;
 	}
-	if (g_cd1 != (iconv_t)-1) {
-		iconv_close(g_cd1);
-		g_cd1 = (iconv_t)-1;
+	if (g_cdUcs2ToEuc != (iconv_t)-1) {
+		iconv_close(g_cdUcs2ToEuc);
+		g_cdUcs2ToEuc = (iconv_t)-1;
 	}
-	if (g_cd2 != (iconv_t)-1) {
-		iconv_close(g_cd2);
-		g_cd2 = (iconv_t)-1;
+	if (g_cdUnused1 != (iconv_t)-1) {
+		iconv_close(g_cdUnused1);
+		g_cdUnused1 = (iconv_t)-1;
 	}
-	if (g_cd3 != (iconv_t)-1) {
-		iconv_close(g_cd3);
-		g_cd3 = (iconv_t)-1;
+	if (g_cdUnused2 != (iconv_t)-1) {
+		iconv_close(g_cdUnused2);
+		g_cdUnused2 = (iconv_t)-1;
 	}
-	if (g_cd4 != (iconv_t)-1) {
-		iconv_close(g_cd4);
-		g_cd4 = (iconv_t)-1;
+	if (g_cdEucToUtf8 != (iconv_t)-1) {
+		iconv_close(g_cdEucToUtf8);
+		g_cdEucToUtf8 = (iconv_t)-1;
 	}
-	if (g_cd5 != (iconv_t)-1) {
-		iconv_close(g_cd5);
-		g_cd5 = (iconv_t)-1;
+	if (g_cdUcs2ToUtf8 != (iconv_t)-1) {
+		iconv_close(g_cdUcs2ToUtf8);
+		g_cdUcs2ToUtf8 = (iconv_t)-1;
 	}
 }
 
@@ -79,16 +79,16 @@ void *unicode_euc2uni(const char *in, int inlen)
 	unsigned int outleft;
 	iconv_t old;
 
-	old = g_cd0;
+	old = g_cdEucToUcs2;
 	if (old == (iconv_t)-1) {
-		g_cd0 = iconv_open(g_csUcs2, g_csEucJp);
-		if (g_cd0 == old)
+		g_cdEucToUcs2 = iconv_open(g_csUcs2, g_csEucJp);
+		if (g_cdEucToUcs2 == old)
 			return 0;
 	}
 	outp = buf;
 	outleft = sizeof(buf) - 2;
-	iconv(g_cd0, 0, 0, 0, 0);
-	iconv(g_cd0, (char **)&in, (unsigned int *)&inlen, &outp, &outleft);
+	iconv(g_cdEucToUcs2, 0, 0, 0, 0);
+	iconv(g_cdEucToUcs2, (char **)&in, (unsigned int *)&inlen, &outp, &outleft);
 	*(unsigned short *)outp = 0;
 	outleft = (sizeof(buf) - 2) - outleft;
 	outleft += 2;
@@ -107,17 +107,17 @@ void *unicode_uni2euc(const unsigned short *in, int inlen)
 	unsigned int outleft;
 	iconv_t old;
 
-	old = g_cd1;
+	old = g_cdUcs2ToEuc;
 	if (old == (iconv_t)-1) {
-		g_cd1 = iconv_open(g_csEucJp, g_csUcs2);
-		if (g_cd1 == old)
+		g_cdUcs2ToEuc = iconv_open(g_csEucJp, g_csUcs2);
+		if (g_cdUcs2ToEuc == old)
 			return 0;
 	}
 	inleft = inlen * 2;
 	outp = buf;
 	outleft = sizeof(buf) - 1;
-	iconv(g_cd1, 0, 0, 0, 0);
-	iconv(g_cd1, (char **)&in, &inleft, &outp, &outleft);
+	iconv(g_cdUcs2ToEuc, 0, 0, 0, 0);
+	iconv(g_cdUcs2ToEuc, (char **)&in, &inleft, &outp, &outleft);
 	*outp = 0;
 	outleft = (sizeof(buf) - 1) - outleft;
 	outleft += 1;
@@ -159,16 +159,16 @@ void *unicode_euc2utf8(const char *in, int inlen)
 	unsigned int outleft;
 	iconv_t old;
 
-	old = g_cd4;
+	old = g_cdEucToUtf8;
 	if (old == (iconv_t)-1) {
-		g_cd4 = iconv_open(g_csUtf8, g_csEucJp);
-		if (g_cd4 == old)
+		g_cdEucToUtf8 = iconv_open(g_csUtf8, g_csEucJp);
+		if (g_cdEucToUtf8 == old)
 			return 0;
 	}
 	outp = buf;
 	outleft = sizeof(buf) - 1;
-	iconv(g_cd4, 0, 0, 0, 0);
-	iconv(g_cd4, (char **)&in, (unsigned int *)&inlen, &outp, &outleft);
+	iconv(g_cdEucToUtf8, 0, 0, 0, 0);
+	iconv(g_cdEucToUtf8, (char **)&in, (unsigned int *)&inlen, &outp, &outleft);
 	*outp = 0;
 	outleft = (sizeof(buf) - 1) - outleft;
 	outp = (char *)TextIM_arg.alloc(outleft + 1);
@@ -186,16 +186,16 @@ void *unicode_uni2utf8(const unsigned short *in, int inbytes)
 	unsigned int size;
 	iconv_t old;
 
-	old = g_cd5;
+	old = g_cdUcs2ToUtf8;
 	if (old == (iconv_t)-1) {
-		g_cd5 = iconv_open(g_csUtf8, g_csUcs2);
-		if (g_cd5 == old)
+		g_cdUcs2ToUtf8 = iconv_open(g_csUtf8, g_csUcs2);
+		if (g_cdUcs2ToUtf8 == old)
 			return 0;
 	}
 	outp = buf;
 	outleft = sizeof(buf) - 1;
-	iconv(g_cd5, 0, 0, 0, 0);
-	iconv(g_cd5, (char **)&in, (unsigned int *)&inbytes, &outp, &outleft);
+	iconv(g_cdUcs2ToUtf8, 0, 0, 0, 0);
+	iconv(g_cdUcs2ToUtf8, (char **)&in, (unsigned int *)&inbytes, &outp, &outleft);
 	*outp = 0;
 	outleft = (sizeof(buf) - 1) - outleft;
 	size = outleft + 4;

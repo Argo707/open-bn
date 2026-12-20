@@ -16,28 +16,38 @@
 #include "tfont.h"
 #include "unicode.h"
 
-static int g_anchorLeft;
-static int g_anchorRight;
-static int g_anchorTop;
+#define FEPLIST_PAGE 9          /* candidates per page */
+#define FEPLIST_LINE_HEIGHT 18  /* also the size of the characters */
+#define FEPLIST_LABEL_WIDTH 26  /* the key label column */
+#define FEPLIST_COUNTER_SIZE 15
+#define FEPLIST_BORDER 16  /* size of the border pieces of the frame */
+
+/* Strings of g_entries. */
+#define FEPLIST_STR_COUNTER 10  /* "current/total" */
+#define FEPLIST_STR_LABELS 11   /* the key labels "1." .. "9.", "0." */
+#define FEPLIST_STR_COUNT 21
+
+static int g_anchorLeft;   /* unused, but part of the layout */
+static int g_anchorRight;  /* unused, but part of the layout */
+static int g_anchorTop;    /* unused, but part of the layout */
 static int g_anchorBottom;
 static int g_listX;
 static int g_listY;
 static int g_listW;
 static int g_listH;
-static int g_itemStride;      /* width of the text column */
-static int g_shown;              /* window open */
-static int g_textWidth;   /* width of the widest string */
+static int g_itemStride;    /* width of the text column */
+static int g_shown;         /* window open */
+static int g_textWidth;     /* width of the widest string */
 static int g_visibleCount;  /* candidates on the current page */
-static int g_pageIndex;        /* current candidate within its page, 1-based */
-static int g_count;              /* total number of candidates */
-static int g_curIndex;          /* current candidate, 1-based */
+static int g_pageIndex;     /* current candidate within its page, 1-based */
+static int g_count;         /* total number of candidates */
+static int g_curIndex;      /* current candidate, 1-based */
 /* The candidates of atok_setcandlist: lengths in UCS-2 characters and texts. */
-static int g_candLen[300];
-static short *g_candText[300];
-static struct PLTM_String g_entries[21]; /* 0..9 candidates, 10 counter, 11..20 key labels */
+static int g_candLen[FEPLIST_MAX_CANDS];
+static short *g_candText[FEPLIST_MAX_CANDS];
+static struct PLTM_String g_entries[FEPLIST_STR_COUNT];  /* the candidates of the page from 0 */
 
 int feplist_pos_x = 0;
-
 
 typedef struct {
 	TexSprite e[9];
@@ -57,9 +67,19 @@ static const SkbDeco g_panelEnt[9] = {
 	{ 8, 8, 0x80808080 },
 };
 
-static const FepPanel g_panelTmpl = { { { 0x00, 0x00, 0, 16, 16 }, { 0x00, 0x10, 0, 16, 16 }, { 0x00, 0x20, 0, 16, 16 },
-    { 0x10, 0x00, 0, 16, 16 }, { 0x10, 0x10, 0, 16, 16 }, { 0x10, 0x20, 0, 16, 16 }, { 0x20, 0x00, 0, 16, 16 },
-    { 0x20, 0x10, 0, 16, 16 }, { 0x20, 0x20, 0, 16, 16 } } };
+static const FepPanel g_panelTmpl = {
+	{
+	    { 0x00, 0x00, 0, 16, 16 },
+	    { 0x00, 0x10, 0, 16, 16 },
+	    { 0x00, 0x20, 0, 16, 16 },
+	    { 0x10, 0x00, 0, 16, 16 },
+	    { 0x10, 0x10, 0, 16, 16 },
+	    { 0x10, 0x20, 0, 16, 16 },
+	    { 0x20, 0x00, 0, 16, 16 },
+	    { 0x20, 0x10, 0, 16, 16 },
+	    { 0x20, 0x20, 0, 16, 16 },
+	},
+};
 
 static const TexUv g_panelUv[9] = {
 	{ 0x0308, 0x0008, 0x0108, 0x0108 },
@@ -72,7 +92,6 @@ static const TexUv g_panelUv[9] = {
 	{ 0x0508, 0x0108, 0x0108, 0x0108 },
 	{ 0x0508, 0x0208, 0x0108, 0x0108 },
 };
-
 
 /* Keeps the list inside the usable screen area of TextIM_arg, on both
  * axes. */
@@ -94,8 +113,8 @@ static __inline__ void feplist_adjust(void)
 	}
 }
 
-/* Sets the initial 30x30 box and prepares the 21 strings: 11 empty, then
- * the key labels "1." .. "9." and "0.". */
+/* Sets the initial box and prepares the strings: the candidates and the counter empty, then
+ * the key labels. */
 int feplist_init(void)
 {
 	char buf[128];
@@ -108,46 +127,43 @@ int feplist_init(void)
 	g_anchorBottom = 30;
 	g_listX = 0;
 	g_itemStride = g_textWidth;
-	g_listW = g_itemStride + 32;
+	g_listW = g_itemStride + 2 * FEPLIST_BORDER;
 	g_listY = g_anchorBottom;
-	g_listH = g_visibleCount * 18 + 47;
+	g_listH = g_visibleCount * FEPLIST_LINE_HEIGHT + 2 * FEPLIST_BORDER + FEPLIST_COUNTER_SIZE;
 
 	feplist_adjust();
 
-	for (i = 0; i < 21; i++) {
-		if (i < 11) {
+	for (i = 0; i < FEPLIST_STR_COUNT; i++) {
+		if (i < FEPLIST_STR_LABELS) {
 			tfont_newstr_euc("", 0, &g_entries[i], 1);
 		} else {
-			int n = i - 10;
+			int n = i - FEPLIST_STR_LABELS + 1;
 
 			n = (9 < n) ? 0 : n;
 			sprintf(buf, "%d.", n);
-			tfont_newstr_euc(buf, strlen(buf), &g_entries[i], 18);
+			tfont_newstr_euc(buf, strlen(buf), &g_entries[i], FEPLIST_LINE_HEIGHT);
 		}
 	}
 	return 1;
 }
 
-/* Opens the window: sizes the box from the current counts (width
- * g_textWidth + 32, height g_visibleCount * 18 + 47) and clamps it. */
+/* Opens the window: sizes the box from the current page and clamps it. */
 int feplist_open(void)
 {
-
 	if (g_shown)
 		return 1;
 	g_shown = 1;
 	g_itemStride = g_textWidth;
-	g_listW = g_itemStride + 32;
+	g_listW = g_itemStride + 2 * FEPLIST_BORDER;
 	g_listX = feplist_pos_x;
 	g_listY = g_anchorBottom;
-	g_listH = g_visibleCount * 18 + 47;
+	g_listH = g_visibleCount * FEPLIST_LINE_HEIGHT + 2 * FEPLIST_BORDER + FEPLIST_COUNTER_SIZE;
 
 	feplist_adjust();
 	return 1;
 }
 
-
-/* Selects candidate index of count: rebuilds the strings of its page of 9,
+/* Selects candidate index of count: rebuilds the strings of its page,
  * measuring each candidate in half-width units (half-width katakana count
  * 1, everything else 2), and the "current/total" counter, then resizes the
  * box as feplist_open does. */
@@ -164,11 +180,11 @@ int feplist_setcurrent(int index, int count)
 
 	g_curIndex = index + 1;
 	g_count = count;
-	g_visibleCount = 9;
-	g_pageIndex = index % 9 + 1;
-	pagebase = index / 9 * 9;
-	if (count < pagebase + 9)
-		g_visibleCount = count % 9;
+	g_visibleCount = FEPLIST_PAGE;
+	g_pageIndex = index % FEPLIST_PAGE + 1;
+	pagebase = index / FEPLIST_PAGE * FEPLIST_PAGE;
+	if (count < pagebase + FEPLIST_PAGE)
+		g_visibleCount = count % FEPLIST_PAGE;
 
 	g_textWidth = 0;
 	for (i = 0; i < g_visibleCount; i++) {
@@ -185,7 +201,7 @@ int feplist_setcurrent(int index, int count)
 					} else {
 						unsigned int code = p[1] | (p[0] << 8);
 
-						if ((unsigned short)(code + 29024) < 64)
+						if (EUC_IS_HALF_KANA(code))
 							w += 1;
 						else
 							w += 2;
@@ -193,29 +209,29 @@ int feplist_setcurrent(int index, int count)
 					TextIM_arg.free(p);
 				}
 			}
-			if (g_textWidth < (((w + 1) >> 1) * 18) + 26)
-				g_textWidth = (((w + 1) >> 1) * 18) + 26;
+			if (g_textWidth < (((w + 1) >> 1) * FEPLIST_LINE_HEIGHT) + FEPLIST_LABEL_WIDTH)
+				g_textWidth = (((w + 1) >> 1) * FEPLIST_LINE_HEIGHT) + FEPLIST_LABEL_WIDTH;
 			tfont_deletestr(&g_entries[i]);
-			tfont_newstr_ucs2(g_candText[i + pagebase], g_candLen[i + pagebase] * 2, &g_entries[i], 18);
+			tfont_newstr_ucs2(g_candText[i + pagebase], g_candLen[i + pagebase] * 2, &g_entries[i],
+			    FEPLIST_LINE_HEIGHT);
 		}
 	}
 
 	sprintf(buf, "%d/%d", g_curIndex, g_count);
-	if (g_textWidth < strlen(buf) * 15 / 2)
-		g_textWidth = strlen(buf) * 15 / 2;
-	tfont_deletestr(&g_entries[10]);
-	tfont_newstr_euc(buf, strlen(buf), &g_entries[10], 15);
+	if (g_textWidth < strlen(buf) * FEPLIST_COUNTER_SIZE / 2)
+		g_textWidth = strlen(buf) * FEPLIST_COUNTER_SIZE / 2;
+	tfont_deletestr(&g_entries[FEPLIST_STR_COUNTER]);
+	tfont_newstr_euc(buf, strlen(buf), &g_entries[FEPLIST_STR_COUNTER], FEPLIST_COUNTER_SIZE);
 
 	g_itemStride = g_textWidth;
-	g_listW = g_itemStride + 32;
+	g_listW = g_itemStride + 2 * FEPLIST_BORDER;
 	g_listX = feplist_pos_x;
 	g_listY = g_anchorBottom;
-	g_listH = g_visibleCount * 18 + 47;
+	g_listH = g_visibleCount * FEPLIST_LINE_HEIGHT + 2 * FEPLIST_BORDER + FEPLIST_COUNTER_SIZE;
 
 	feplist_adjust();
 	return 1;
 }
-
 
 /* Maps a key to a candidate of the current page (ASCII '1'..'9' or the
  * half-width kana of the JIS number row; '0' selects nothing) and sends it
@@ -267,17 +283,13 @@ int feplist_checkkey(int key)
 	if (sel < 0)
 		return 0;
 
-	index = ((g_curIndex - 1) / 9) * 9 + sel;
+	index = ((g_curIndex - 1) / FEPLIST_PAGE) * FEPLIST_PAGE + sel;
 	if (!(index < g_count))
 		return 1;
-	return atok_sendmsg(3, (unsigned short)index);
+	return atok_sendmsg(ATOK_SEND_SELECT, (unsigned short)index);
 }
 
-/* tfont_drawstr color attribute */
-static unsigned int g_drawFontAttr[4] = { 0x80808080, 0x80808080, 0x80808080, 0x80808080 };
-
-/* fepmain_alpha[1] low byte: list alpha */
-
+static unsigned int g_textAttr[4] = { 0x80808080, 0x80808080, 0x80808080, 0x80808080 };  /* of tfont_drawstr */
 
 /* Draws the list: the nine-patch panel sized to the widest string, the
  * highlight bar on the current candidate, then key labels, candidates and
@@ -298,18 +310,18 @@ void feplist_draw(void)
 	maxw = 0;
 	for (i = 0; i < g_visibleCount; i++) {
 		if (tfont_gettextrect(&g_entries[i]) >= 0) {
-			w = (g_entries[i].w >> 6) + 26;
+			w = (g_entries[i].w >> 6) + FEPLIST_LABEL_WIDTH;
 			if (maxw < w)
 				maxw = w;
 		}
 	}
-	if (tfont_gettextrect(&g_entries[10]) >= 0) {
-		w = g_entries[10].w >> 6;
+	if (tfont_gettextrect(&g_entries[FEPLIST_STR_COUNTER]) >= 0) {
+		w = g_entries[FEPLIST_STR_COUNTER].w >> 6;
 		if (maxw < w)
 			maxw = w;
 	}
 	if (maxw > 0) {
-		ext = maxw + 34;
+		ext = maxw + 2 + 2 * FEPLIST_BORDER;
 		if (g_listW < ext) {
 			g_itemStride = maxw + 2;
 			g_listW = ext;
@@ -323,10 +335,10 @@ void feplist_draw(void)
 	box = g_panelTmpl;
 
 	rgbmask = 0x00ffffff;
-	dx = g_listW - 32;
+	dx = g_listW - 2 * FEPLIST_BORDER;
 	if (dx < 0)
 		dx = 0;
-	dy = g_listH - 32;
+	dy = g_listH - 2 * FEPLIST_BORDER;
 	if (dy < 0)
 		dy = 0;
 
@@ -350,7 +362,7 @@ void feplist_draw(void)
 	bottomRight->y = right->h + right->y;
 	box.e[8].x = box.e[7].x;
 
-	textimsub_tex_use(6);
+	textimsub_tex_use(TEXTIM_TEX_TEXTFIELD);
 	ent = g_panelEnt;
 	for (i = 8; i >= 0; i--) {
 		textimsub_tex_opt(((unsigned int)(unsigned char)fepmain_alpha[1] << 24) | (ent->color & rgbmask),
@@ -360,16 +372,17 @@ void feplist_draw(void)
 
 	textimsub_flush();
 	baseY = g_listY + 33;
-	baseX = g_listX + 16;
-	textimsub_grad(0x7c753c1a, 0x80fa8c50, g_listX + 14, (g_pageIndex - 1) * 18 + baseY - 18, g_itemStride + 4, 20);
+	baseX = g_listX + FEPLIST_BORDER;
+	textimsub_grad(0x7c753c1a, 0x80fa8c50, g_listX + 14,
+	    (g_pageIndex - 1) * FEPLIST_LINE_HEIGHT + baseY - FEPLIST_LINE_HEIGHT, g_itemStride + 4, 20);
 	textimsub_flush();
 
 	for (i = 0; i < g_visibleCount; i++) {
-		tfont_drawstr(baseX, baseY, &g_entries[i + 11], g_drawFontAttr);
-		tfont_drawstr(baseX + 26, baseY, &g_entries[i], g_drawFontAttr);
-		baseY += 18;
+		tfont_drawstr(baseX, baseY, &g_entries[i + FEPLIST_STR_LABELS], g_textAttr);
+		tfont_drawstr(baseX + FEPLIST_LABEL_WIDTH, baseY, &g_entries[i], g_textAttr);
+		baseY += FEPLIST_LINE_HEIGHT;
 	}
-	tfont_drawstr(baseX, baseY, &g_entries[10], g_drawFontAttr);
+	tfont_drawstr(baseX, baseY, &g_entries[FEPLIST_STR_COUNTER], g_textAttr);
 }
 
 int feplist_shutdown(void)
@@ -379,7 +392,7 @@ int feplist_shutdown(void)
 	if (g_shown)
 		feplist_close();
 
-	for (i = 0; i < 21; i++)
+	for (i = 0; i < FEPLIST_STR_COUNT; i++)
 		tfont_deletestr(&g_entries[i]);
 	return 1;
 }
@@ -433,25 +446,25 @@ int feplist_move(int x, int y, int w, int h)
 	return 1;
 }
 
-/* Returns 1 when the mouse is over the list, otherwise ret (the result of the
+/* Returns 1 when the mouse is over the list, otherwise used (the result of the
  * layers before). */
-int feplist_updatemouse(TextIMMouse *m, int ret)
+int feplist_updatemouse(TextIMMouse *m, int used)
 {
 	int mx, my;
 
 	if (!g_shown)
-		return ret;
+		return used;
 
 	mx = skb_mouse_pos.x;
 	if (mx < g_listX)
-		return ret;
+		return used;
 	if (!(mx < g_listX + g_listW))
-		return ret;
+		return used;
 
 	my = skb_mouse_pos.y;
 	if (my < g_listY)
-		return ret;
+		return used;
 	if (my < g_listY + g_listH)
 		return 1;
-	return ret;
+	return used;
 }

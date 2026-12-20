@@ -47,14 +47,14 @@ typedef struct TextIM_ArgTable {
 	/* 0x44 */ int frameRate;  /* frames per second */
 	/* 0x48 */ float scaleX;
 	/* 0x4C */ float scaleY;
-	/* 0x50 */ int flags;  /* bit 0: drag the keyboard with the mouse; bit 1: not the bars */
+	/* 0x50 */ int flags;  /* TEXTIM_FLAG_* */
 	/* 0x54 */ int fepOption;  /* second argument of fepmain_init */
 	/* 0x58 */ int repeatTime1;  /* key repeat, in ms */
 	/* 0x5C */ int repeatTime2;
 	/* 0x60 */ int kbdDelay;  /* USB keyboard repeat */
 	/* 0x64 */ int kbdRate;
 	/* 0x68 */ int dragThreshold;  /* mouse drag threshold */
-	/* 0x6C */ int keepFocus;
+	/* 0x6C */ int focusFollowsMouse;  /* the key under the mouse takes the focus */
 	/* 0x70 */ TextIM_Bounds screen;  /* usable screen area */
 	/* 0x88 */ int listMinX;  /* list bounds (feplist) */
 	/* 0x8C */ int listMarginX;
@@ -62,6 +62,10 @@ typedef struct TextIM_ArgTable {
 	/* 0x94 */ int listMarginY;
 	/* 0x98 */ int unused98;  /* set by the host, not read by the library */
 } TextIM_ArgTable;   /* size = 0x9C */
+
+/* Bits of TextIM_ArgTable.flags. */
+#define TEXTIM_FLAG_DRAG_SKB 0x1  /* the mouse can drag the software keyboard */
+#define TEXTIM_FLAG_DRAG_BAR 0x2  /* the mouse can drag the mode bars */
 
 /* A rectangle of the text field (fepmain.c): the room of the preedit line and the whole field.
  * The library uses only the size; textim.cpp fills x and y with window coordinates. */
@@ -72,11 +76,13 @@ typedef struct FepRect {
 	/* 0x0C */ int h;
 } __attribute__((aligned(16))) FepRect;
 
-/* Code sequences of skbcore_setinhibitchars: a count and 40-byte entries
- * (int[10], 0-terminated; seq[i][1] == 0 means a single character). */
+/* Code sequences of skbcore_setinhibitchars: a count and 0-terminated entries (seq[i][1] == 0 means a
+ * single character); in the list of function keys, SKB_CODE_* values. */
+#define SKB_CODE_SEQ_LEN 10
+
 typedef struct SkbCodeList {
 	/* 0x00 */ unsigned int count;
-	/* 0x04 */ int (*seq)[10];
+	/* 0x04 */ int (*seq)[SKB_CODE_SEQ_LEN];
 } SkbCodeList;
 
 /* Buttons of the pad words of TextIMMsg (bit order of the bn pad word, libpad style). */
@@ -97,15 +103,29 @@ typedef struct SkbCodeList {
 #define TEXTIM_PAD_CROSS 0x4000
 #define TEXTIM_PAD_SQUARE 0x8000
 
+#define TEXTIM_PAD_BUTTONS 16
+#define TEXTIM_PADS 2  /* pads in a TEXTIM_MSG_PAD message */
+
 /* Mouse position. */
 typedef struct SkbMousePos {
 	int x;
 	int y;
 } __attribute__((aligned(8))) SkbMousePos;
 
+/* States of TextIMMouse.button. */
+#define TEXTIM_MOUSE_DOWN 0
+#define TEXTIM_MOUSE_UP 1
+
+/* Mouse drag of a window or bar, against TextIM_arg.dragThreshold. */
+enum {
+	TEXTIM_DRAG_NONE,
+	TEXTIM_DRAG_PRESSED,  /* button down, not moved past the threshold yet */
+	TEXTIM_DRAG_MOVING    /* it follows the mouse */
+};
+
 /* The mouse part of an input message. */
 typedef struct TextIMMouse {
-	/* 0x00 */ int button;  /* 0 pressed, 1 released */
+	/* 0x00 */ int button;  /* TEXTIM_MOUSE_* */
 	/* 0x04 */ int pad4;
 	/* 0x08 */ SkbMousePos pos;  /* 1/16 pixel */
 } TextIMMouse;
@@ -116,11 +136,11 @@ typedef struct TextIMMouse {
 
 /* An input message of TextIM_SendMessage. */
 typedef struct TextIMMsg {
-	/* 0x00 */ int type;  /* 0: pads, 1: mouse */
+	/* 0x00 */ int type;  /* TEXTIM_MSG_* */
 	/* 0x04 */ int pad4;
 	/* 0x08 */ union {
-		unsigned int pad[2];  /* type 0: the buttons of pad 0 and pad 1 */
-		TextIMMouse mouse;    /* type 1 */
+		unsigned int pad[TEXTIM_PADS];  /* TEXTIM_MSG_PAD: the buttons of each pad */
+		TextIMMouse mouse;    /* TEXTIM_MSG_MOUSE */
 	} body;
 	/* 0x18 */ int pad18[2];
 } TextIMMsg; /* size = 0x20 */
@@ -132,7 +152,7 @@ typedef struct TextIMMsg {
 #define TEXTIM_RET_MODEBAR 5  /* the mode bar: shown, position and margins */
 
 /* Editing keys in the text of a TEXTIM_RET_TEXT message (fepmain_recvkey): single characters
-   below 32 and from 127. */
+ * below 32 and from 127. */
 #define TEXTIM_CHAR_BACKSPACE 8
 #define TEXTIM_CHAR_TAB 9
 #define TEXTIM_CHAR_ENTER 10
@@ -150,11 +170,11 @@ typedef struct TextIMMsg {
 #define TEXTIM_CHAR_SHIFT_ENTER 133  /* ends the input */
 
 /* Sound effects of a TEXTIM_RET_SOUND message (textimsub_sound): the host plays them from
-   the system sound bank. */
+ * the system sound bank. */
 #define TEXTIM_SE_MODE 6      /* input mode or keyboard changed */
 #define TEXTIM_SE_ENTER 7     /* Enter, end of the input (the host plays it softer) */
 #define TEXTIM_SE_CANCEL 8    /* Escape */
-#define TEXTIM_SE_HELP 30     /* the help screen opens */
+#define TEXTIM_SE_HELP 30     /* the help screen or the IME opens */
 #define TEXTIM_SE_MOVE 32     /* a cursor key moves the text cursor or the candidate */
 #define TEXTIM_SE_KEY 33      /* a character, space, shift or tab key */
 #define TEXTIM_SE_BACK 34     /* Backspace or Delete, and a key that does nothing */
@@ -162,14 +182,14 @@ typedef struct TextIMMsg {
 
 /* A message the library sends back to the host through sendBack. */
 typedef struct TextIM_ReturnMessage_t {
-	/* 0x00 */ int type;  /* 2: UCS-2 text, 3: sound effect, 4: keyboard rectangle, 5: mode bar */
+	/* 0x00 */ int type;  /* TEXTIM_RET_* */
 	/* 0x04 */ int pad04[3];
 	/* 0x10 */ union {
-		short *text;  /* type 2: the host frees its copy after delivery */
-		int value;    /* type 3: sound effect code; types 4, 5: shown */
+		short *text;  /* TEXTIM_RET_TEXT: the host frees its copy after delivery */
+		int value;    /* TEXTIM_RET_SOUND: the TEXTIM_SE_* code; the others: shown */
 	} u;
 	/* 0x14 */ int pad14[3];
-	/* 0x20 */ int rect[4];  /* types 4, 5: x, y and size or margins */
+	/* 0x20 */ int rect[4];  /* TEXTIM_RET_SKBRECT, TEXTIM_RET_MODEBAR: x, y and size or margins */
 } __attribute__((aligned(16))) TextIM_ReturnMessage_t; /* size = 0x30 */
 
 #ifdef __cplusplus

@@ -17,13 +17,16 @@
 #include "tfont.h"
 #include "unicode.h"
 
-/* Key repeat times and frame rate (in frames, recomputed by TextIM_Init),
- * the text field state, then the two mutexes. */
+/* Default repeat of the USB keyboard, in ms. */
+#define KBD_REPEAT_PERIOD 30
+#define KBD_REPEAT_DELAY 500
+
+/* Pad repeat: first delay, period and long press, in frames (TextIM_Init converts them from ms). */
 int skb_repeat_time1 = 20;
 int skb_repeat_time2 = 4;
-static int g_skbRepeatTime3 = 90;
-static int g_skbFrameRate = 60;
-static int g_fieldBeforeState = 0;
+static int g_longPressTime = 90;
+static int g_frameRate = 60;  /* unused, but part of the layout */
+static int g_padsIdle = 0;    /* the pads were seen released since TextIM_SkbOpen */
 pthread_mutex_t textim_recv_mutex = PTHREAD_MUTEX_INITIALIZER;   /* guards the TextIM_* entry points */
 
 /* Guards the messages sent back to the host through TextIM_arg.sendBack. */
@@ -38,15 +41,14 @@ int skb_region;
 int skb_lang;
 int skb_interlace;
 
-/* Pad key repeat state, per pad: a frame counter per button, the previous raw
-   and masked state, and the enabled-button mask (0xC00 = the two buttons that
-   are always active, plus the first button pressed). */
-static unsigned int g_padRepeat[2][16];
-static unsigned int g_padPrev[2];
-static unsigned int g_padPrevMasked[2];
-static unsigned int g_padMask[2];
+/* Pad repeat state, per pad: the frames each button has been held, the previous raw and masked state, and
+ * the enabled buttons (L1 and R1, and the last button newly pressed). */
+static unsigned int g_padRepeat[TEXTIM_PADS][TEXTIM_PAD_BUTTONS];
+static unsigned int g_padPrev[TEXTIM_PADS];
+static unsigned int g_padPrevMasked[TEXTIM_PADS];
+static unsigned int g_padMask[TEXTIM_PADS];
 
-static int g_skbCloseFlag;
+static int g_opened; /* between TextIM_SkbOpen and TextIM_SkbClose */
 static int g_usbkbdStatus;
 
 static int textim_setup(int rate, int delay);
@@ -62,14 +64,14 @@ static void textim_pad_reset(void)
 	memset(g_padPrevMasked, 0, sizeof(g_padPrevMasked));
 	memset(g_padMask, 0, sizeof(g_padMask));
 	v = TEXTIM_PAD_L1 | TEXTIM_PAD_R1;
-	for (i = 1; i >= 0; i--)
+	for (i = TEXTIM_PADS - 1; i >= 0; i--)
 		g_padMask[i] = v;
 }
 
 /* Copies the caller's descriptor into TextIM_arg, then brings up the six
-   layers in order (unicode, tfont, textimsub, bar, fepmain, skbmain); if one
-   fails, shuts down those already started and returns 0. Repeat times are
-   converted from milliseconds to frames. */
+ * layers in order (unicode, tfont, textimsub, bar, fepmain, skbmain); if one
+ * fails, shuts down those already started and returns 0. Repeat times are
+ * converted from milliseconds to frames. */
 int TextIM_Init(TextIM_ArgTable *cfg)
 {
 	TextIM_arg = *cfg;
@@ -79,13 +81,13 @@ int TextIM_Init(TextIM_ArgTable *cfg)
 	skb_lang = 0;
 	skb_mouse_pos.x = skb_mouse_pos.y = 0;
 	skb_mouse_pushed = 0;
-	g_skbCloseFlag = 0;
+	g_opened = 0;
 	g_usbkbdStatus = 1;
-	g_fieldBeforeState = 0;
-	g_skbFrameRate = TextIM_arg.frameRate;
+	g_padsIdle = 0;
+	g_frameRate = TextIM_arg.frameRate;
 	skb_repeat_time1 = TextIM_arg.repeatTime1 * TextIM_arg.frameRate / 1000;
 	skb_repeat_time2 = TextIM_arg.repeatTime2 * TextIM_arg.frameRate / 1000;
-	g_skbRepeatTime3 = TextIM_arg.frameRate * 1500 / 1000;
+	g_longPressTime = TextIM_arg.frameRate * 1500 / 1000;
 	pthread_mutex_init(&textim_recv_mutex, 0);
 	pthread_mutex_init(&textim_send_mutex, 0);
 	textim_pad_reset();
@@ -112,7 +114,9 @@ int TextIM_Init(TextIM_ArgTable *cfg)
 		pthread_mutex_unlock(&textim_recv_mutex);
 		return 0;
 	}
-	if (!fepmain_init((TextIM_arg.flags & 3) != 0, TextIM_arg.fepOption)) {
+	/* Flags double as the key map: any drag flag selects atok12n, none selects ps2ime */
+	if (!fepmain_init((TextIM_arg.flags & (TEXTIM_FLAG_DRAG_SKB | TEXTIM_FLAG_DRAG_BAR)) != 0,
+	        TextIM_arg.fepOption)) {
 		bar_shutdown();
 		textimsub_shutdown();
 		tfont_shutdown();
@@ -133,23 +137,22 @@ int TextIM_Init(TextIM_ArgTable *cfg)
 	return 1;
 }
 
-/* Handles a "key" message (two words, the state of the two pads). The first
-   message with both pads idle resets the state; then for each pad computes
-   pressed / repeated / released buttons and the two long-press thresholds,
-   and passes them to skbmain_input_pad. */
+/* Handles a pad message. After TextIM_SkbOpen, messages are ignored until both pads are released; then for
+ * each pad it computes the buttons pressed, repeated and released and those held past one and two long
+ * presses, and passes them to skbmain_input_pad. */
 static void textim_send_key(unsigned int *pad)
 {
 	int i, j;
 
-	if (!g_fieldBeforeState) {
-		for (i = 0; i < 2; i++)
+	if (!g_padsIdle) {
+		for (i = 0; i < TEXTIM_PADS; i++)
 			if (pad[i] != 0)
 				return;
 		textim_pad_reset();
-		g_fieldBeforeState = 1;
+		g_padsIdle = 1;
 	}
 
-	for (i = 0; i < 2; i++) {
+	for (i = 0; i < TEXTIM_PADS; i++) {
 		unsigned int press, repeat, release, rep1, rep2;
 		unsigned int bit, cur;
 		unsigned int now, old;
@@ -160,7 +163,7 @@ static void textim_send_key(unsigned int *pad)
 		if (old != pad[i]) {
 			now = (old ^ pad[i]) & pad[i] & ~(TEXTIM_PAD_L1 | TEXTIM_PAD_R1);
 
-			for (j = 0; j < 16; j++) {
+			for (j = 0; j < TEXTIM_PAD_BUTTONS; j++) {
 				if (now & (1 << j)) {
 					g_padMask[i] = (1 << j) | TEXTIM_PAD_L1 | TEXTIM_PAD_R1;
 					break;
@@ -169,7 +172,7 @@ static void textim_send_key(unsigned int *pad)
 		}
 
 		cur = pad[i] & g_padMask[i];
-		for (j = 0; j < 16; j++) {
+		for (j = 0; j < TEXTIM_PAD_BUTTONS; j++) {
 			now = pad[i] & g_padMask[i] & bit;
 			old = g_padPrevMasked[i] & bit;
 
@@ -185,9 +188,9 @@ static void textim_send_key(unsigned int *pad)
 
 				if (t == 0 || (t >= skb_repeat_time1 && (t - skb_repeat_time1) % skb_repeat_time2 == 0))
 					repeat |= bit;
-				if (g_padRepeat[i][j] >= g_skbRepeatTime3)
+				if (g_padRepeat[i][j] >= g_longPressTime)
 					rep1 |= bit;
-				if (g_padRepeat[i][j] >= g_skbRepeatTime3 * 2) {
+				if (g_padRepeat[i][j] >= g_longPressTime * 2) {
 					rep2 |= bit;
 					g_padRepeat[i][j] -= skb_repeat_time2;
 				}
@@ -204,8 +207,8 @@ static void textim_send_key(unsigned int *pad)
 	}
 }
 
-/* Initialises the two mutexes, starts the console keyboard and, if
-   conkbd_init succeeds, sets the key rate. Returns 1/0. */
+/* Initializes the two mutexes and starts the console keyboard with the given repeat; returns 0 if
+ * conkbd_init fails. */
 int TextIM_Init0(int rate, int delay)
 {
 	pthread_mutex_init(&textim_recv_mutex, 0);
@@ -254,10 +257,8 @@ void TextIM_Run(void)
 	pthread_mutex_unlock(&textim_recv_mutex);
 }
 
-/* Dispatches an input message under textim_recv_mutex. type 0 = key
-   (textim_send_key), type 1 = mouse (updates skb_mouse_pushed/skb_mouse_pos,
-   scales the coordinates by 1/16, then fepmain_input_mouse ->
-   skbmain_input_mouse). */
+/* Dispatches an input message: the pads to textim_send_key; the mouse sets skb_mouse_pushed and skb_mouse_pos
+ * (in pixels) and goes to the text field, then to the keyboard. */
 void TextIM_SendMessage(struct TextIMMsg *m)
 {
 	int type;
@@ -274,7 +275,7 @@ void TextIM_SendMessage(struct TextIMMsg *m)
 	case TEXTIM_MSG_MOUSE:
 		b = m->body.mouse.button;
 		body = &m->body.mouse;
-		if (b == 0)
+		if (b == TEXTIM_MOUSE_DOWN)
 			skb_mouse_pushed = type;
 		if (b == type)
 			skb_mouse_pushed = 0;
@@ -304,28 +305,27 @@ void TextIM_Delete(void)
 	pthread_mutex_unlock(&textim_recv_mutex);
 }
 
-
 void TextIM_SkbOpen(SkbCodeList *inhibit, SkbCodeList *enable, SkbCodeList *ctrl)
 {
 	pthread_mutex_lock(&textim_recv_mutex);
-	if (g_skbCloseFlag == 0) {
+	if (g_opened == 0) {
 		skbmain_show_skb_flag = 0;
 		skbmain_show_help_flag = 0;
 		skbmain_setinhibitchars(inhibit, enable, ctrl);
 		fepmain_open();
-		g_skbCloseFlag = 1;
+		g_opened = 1;
 	}
-	g_fieldBeforeState = 0;
+	g_padsIdle = 0;
 	pthread_mutex_unlock(&textim_recv_mutex);
 }
 
 void TextIM_SkbClose(void)
 {
 	pthread_mutex_lock(&textim_recv_mutex);
-	if (g_skbCloseFlag) {
+	if (g_opened) {
 		skbmain_close();
 		fepmain_close();
-		g_skbCloseFlag = 0;
+		g_opened = 0;
 	}
 	pthread_mutex_unlock(&textim_recv_mutex);
 }
@@ -336,7 +336,6 @@ void TextIM_SkbResetCursorpos(void)
 	skbmain_reset_cursorpos();
 	pthread_mutex_unlock(&textim_recv_mutex);
 }
-
 
 void TextIM_SkbChangeMode(int keyboard, int qwerty)
 {
@@ -473,7 +472,7 @@ int TextIM_SkbCheckShown(void)
 {
 	int r;
 	pthread_mutex_lock(&textim_recv_mutex);
-	r = g_skbCloseFlag;
+	r = g_opened;
 	pthread_mutex_unlock(&textim_recv_mutex);
 	return r;
 }
@@ -534,9 +533,9 @@ int TextIM_SetKbdrate(int newRate, int newDelay)
 	int delay = newDelay;
 	pthread_mutex_lock(&textim_recv_mutex);
 	if (!(0 < rate))
-		rate = 30;
+		rate = KBD_REPEAT_PERIOD;
 	if (!(0 < delay))
-		delay = 500;
+		delay = KBD_REPEAT_DELAY;
 	r = conkbd_setkbdrate(rate, delay);
 	pthread_mutex_unlock(&textim_recv_mutex);
 	return r;
@@ -608,7 +607,7 @@ int TextIM_GetSoftkbdFixinput(int *outA, int *outB)
 
 int textim_SkbCheckShown(void)
 {
-	return g_skbCloseFlag;
+	return g_opened;
 }
 
 int textim_SetUsbkbdStatus(int status)
@@ -641,13 +640,12 @@ void textim_SendBackSoundMessage(int code)
 	pthread_mutex_unlock(&textim_send_mutex);
 }
 
-/* The same normalisation as TextIM_SetKbdrate (rate <= 0 -> 30,
- * delay <= 0 -> 500), then conkbd_setkbdrate, without the mutex. */
+/* TextIM_SetKbdrate without the mutex. */
 static int textim_setup(int rate, int delay)
 {
 	if (!(0 < rate))
-		rate = 30;
+		rate = KBD_REPEAT_PERIOD;
 	if (!(0 < delay))
-		delay = 500;
+		delay = KBD_REPEAT_DELAY;
 	return conkbd_setkbdrate(rate, delay);
 }

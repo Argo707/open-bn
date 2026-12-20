@@ -1,7 +1,6 @@
 /*
- * Help panel of the software keyboard: the ATOK logo and version (region 0
- * only), a help map chosen by language, and the 9x9 grid of key labels.
- * In region 0, language 1 uses map 8 and the second variant of the ATOK art.
+ * Help panel of the software keyboard: a picture of the pad with nine framed labels, drawn from the
+ * help map of the language, and in region 0 the ATOK logo and version.
  */
 
 #include "textim_debug.h"
@@ -9,7 +8,14 @@
 #include "textim_glob.h"
 #include "skbhelp.h"
 
-/* Rectangle of a key label row, the template of its nine sprites. */
+#define HELP_LABELS 9        /* labels of a help map */
+#define FRAME_SLICES 9       /* sprites of a label frame */
+#define FRAME_CORNER 16      /* corner size of a label frame, pixels */
+#define HELP_MAP_JP_ENGLISH 8  /* region 0 with language 1 */
+#define HELP_COLOR 0x80808080
+#define HELP_Y 35
+
+/* A label frame: its top left corner and the size inside the corners. */
 typedef struct {
 	int x;
 	int y;
@@ -17,26 +23,23 @@ typedef struct {
 	int h;
 } __attribute__((aligned(16))) HelpRect;
 
-/* Help map of one language: three sprite pointers, the label row templates, four parallel uv
-   pointers and two counts. */
+/* Help map of one language: the sprites and texture rectangles of the label texts, of the pad
+ * picture and its items, and of the title, and the label frames. */
 typedef struct {
-	/* 0x00 */ TexSprite *spBody;
-	/* 0x04 */ TexSprite *spRow;
+	/* 0x00 */ TexSprite *spText;
+	/* 0x04 */ TexSprite *spItems;
 	/* 0x08 */ TexSprite *spTitle;
-	/* 0x0C */ HelpRect *spKey;  /* row templates, read by skbhelp_init */
-	/* 0x10 */ TexUv *uvBody;
-	/* 0x14 */ TexUv *uvRow;
+	/* 0x0C */ HelpRect *frames;
+	/* 0x10 */ TexUv *uvText;
+	/* 0x14 */ TexUv *uvItems;
 	/* 0x18 */ TexUv *uvTitle;
-	/* 0x1C */ TexUv *uvKey;
-	/* 0x20 */ int nBody;
-	/* 0x24 */ int nRow;
+	/* 0x1C */ TexUv *uvFrame;  /* the nine slices */
+	/* 0x20 */ int nText;
+	/* 0x24 */ int nItems;
 } HelpMap;
 
-
-/* Help panel art: uv entries of title, pad items, characters (_JE variant for
-   map 8), frame and ATOK; then the sprites of the title and, for each of the
-   nine languages, of pad items, characters and frame; then the ATOK sprites
-   and the nine maps that point to them. */
+/* The art of the help maps: texture rectangles (uv), then sprites and frames for each language, the
+ * ATOK logo and version, and the maps. */
 TexUv g_uvTitleSrc[9] = {
 	{ 3336, 1568, 3336, 392 },
 	{ 3336, 24, 3336, 368 },
@@ -446,31 +449,29 @@ HelpMap g_HelpMapsNTSC[9] = {
 	    &g_uvTitleSrc[8], g_uvFrameSrc, 9, 10 },
 };
 
-/* 9 rows x 9 sprites, built by skbhelp_init. */
-static TexSprite g_helpKeySp[9][9];
+/* The label frames of the help map, built by skbhelp_init. */
+static TexSprite g_frameSp[HELP_LABELS][FRAME_SLICES];
 
-
-/* Builds the nine "nine-slice" sprites of a label from its rectangle:
-   16x16 corners, edges and centre stretched over w/h. */
-static void skbhelp_make_row(TexSprite *row, HelpRect *tmpl)
+/* Cuts a label frame into nine sprites: square corners, and edges and center stretched to its size. */
+static void skbhelp_make_frame(TexSprite *slices, HelpRect *frame)
 {
-	int cw = 16;
-	int ch = 16;
+	int cw = FRAME_CORNER;
+	int ch = FRAME_CORNER;
 	int i = 0;
 	int j;
-	TexSprite *p = row;
-	TexSprite *left = &row[1];
-	TexSprite *bottomLeft = &row[2];
-	TexSprite *top = &row[3];
-	TexSprite *center = &row[4];
-	TexSprite *bottom = &row[5];
-	TexSprite *right = &row[7];
-	TexSprite *bottomRight = &row[8];
-	HelpRect r = *tmpl;
+	TexSprite *p = slices;
+	TexSprite *left = &slices[1];
+	TexSprite *bottomLeft = &slices[2];
+	TexSprite *top = &slices[3];
+	TexSprite *center = &slices[4];
+	TexSprite *bottom = &slices[5];
+	TexSprite *right = &slices[7];
+	TexSprite *bottomRight = &slices[8];
+	HelpRect r = *frame;
 
 	for (; i < 3; i++) {
 		for (j = 0; j < 3; j++) {
-			p = &row[i * 3 + j];
+			p = &slices[i * 3 + j];
 			p->x = r.x + i * cw;
 			p->y = r.y + j * ch;
 			p->z = 0;
@@ -485,52 +486,51 @@ static void skbhelp_make_row(TexSprite *row, HelpRect *tmpl)
 	center->w = r.w;
 	bottom->w = r.w;
 	bottom->y = r.h + center->y;
-	row[6].x = row[5].x + bottom->w;
-	row[7].x = row[6].x;
+	slices[6].x = slices[5].x + bottom->w;
+	slices[7].x = slices[6].x;
 	right->h = r.h;
 	bottomRight->y = right->h + right->y;
-	row[8].x = row[7].x;
+	slices[8].x = slices[7].x;
 }
 
-#define HELP_COLOR 0x80808080
-#define HELP_ORGY  35
-
+/* Draws the help panel over a black screen. */
 void skbhelp_exec(void)
 {
 	HelpMap *m;
 	int idx;
 	int i;
 	int j;
-	int step;
+	int tex;
 
 	textimsub_black();
-	textimsub_tex_use(7);
+	textimsub_tex_use(TEXTIM_TEX_HELP_ITEMS);
 	idx = skb_lang;
 	if (skb_region == 0) {
 		int alt = 0;
 
 		if (idx == 1) {
-			idx = 8;
+			idx = HELP_MAP_JP_ENGLISH;
 			alt = 1;
 		}
-		textimsub_tex_opt(HELP_COLOR, 0, HELP_ORGY, g_spAtokLogoSrc + alt, g_uvAtokLogoSrc);
-		textimsub_tex_opt(HELP_COLOR, 0, HELP_ORGY, g_spAtokVerSrc + alt, g_uvAtokVerSrc + alt);
+		textimsub_tex_opt(HELP_COLOR, 0, HELP_Y, g_spAtokLogoSrc + alt, g_uvAtokLogoSrc);
+		textimsub_tex_opt(HELP_COLOR, 0, HELP_Y, g_spAtokVerSrc + alt, g_uvAtokVerSrc + alt);
 	}
 	m = &g_HelpMapsNTSC[idx];
-	textimsub_tex_opt(HELP_COLOR, 0, HELP_ORGY, m->spTitle, m->uvTitle);
-	for (i = 0; i < m->nRow; i++)
-		textimsub_tex_opt(HELP_COLOR, 0, HELP_ORGY, m->spRow + i, m->uvRow + i);
-	for (i = 0; i < 9; i++)
-		for (j = 0; j < 9; j++)
-			textimsub_tex_opt(HELP_COLOR, 0, HELP_ORGY, &g_helpKeySp[i][j], m->uvKey + j);
-	step = idx + 8;
-	if (step > 15)
-		step = 9;
-	textimsub_tex_use(step);
-	for (i = 0; i < m->nBody; i++)
-		textimsub_tex_opt(HELP_COLOR, 0, HELP_ORGY, m->spBody + i, m->uvBody + i);
+	textimsub_tex_opt(HELP_COLOR, 0, HELP_Y, m->spTitle, m->uvTitle);
+	for (i = 0; i < m->nItems; i++)
+		textimsub_tex_opt(HELP_COLOR, 0, HELP_Y, m->spItems + i, m->uvItems + i);
+	for (i = 0; i < HELP_LABELS; i++)
+		for (j = 0; j < FRAME_SLICES; j++)
+			textimsub_tex_opt(HELP_COLOR, 0, HELP_Y, &g_frameSp[i][j], m->uvFrame + j);
+	tex = idx + TEXTIM_TEX_HELP_LANG;
+	if (tex >= TEXTIM_TEX_COUNT)
+		tex = TEXTIM_TEX_HELP_LANG + 1;  /* the English text */
+	textimsub_tex_use(tex);
+	for (i = 0; i < m->nText; i++)
+		textimsub_tex_opt(HELP_COLOR, 0, HELP_Y, m->spText + i, m->uvText + i);
 }
 
+/* Builds the label frames of the help map of the language. */
 int skbhelp_init(void)
 {
 	HelpMap *m;
@@ -539,10 +539,10 @@ int skbhelp_init(void)
 
 	idx = skb_lang;
 	if (skb_region == 0 && idx == 1)
-		idx = 8;
+		idx = HELP_MAP_JP_ENGLISH;
 	m = &g_HelpMapsNTSC[idx];
-	for (i = 0; i < 9; i++)
-		skbhelp_make_row(g_helpKeySp[i], m->spKey + i);
+	for (i = 0; i < HELP_LABELS; i++)
+		skbhelp_make_frame(g_frameSp[i], m->frames + i);
 	return 1;
 }
 
