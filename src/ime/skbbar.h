@@ -9,10 +9,10 @@
 void skbbar_clear_modedata(void);
 int skbbar_shutdown(void);
 void skbbar_select_modedata(int index);
-void skbbar_move(int x, int y, int flag);
+void skbbar_move(int x, int y, int clamp);
 int skbbar_init(void);
 void skbbar_set_modedata(int *data, int count);
-void skbbar_exec(SkbKey *k);
-int skbbar_updatemouse(TextIMMouse *m, int ret);
+void skbbar_exec(SkbKey *owner);
+int skbbar_updatemouse(TextIMMouse *m, int used);
 
 #endif

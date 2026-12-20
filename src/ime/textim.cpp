@@ -17,12 +17,13 @@
 #include <sys/wait.h>
 
 #include "gfx/texture.h"
-/* Callbacks given to the texture loader (allocator, deallocator, DMA queue,
-   texture creation), the UCS-2 length and the two font wrappers. */
 #include "lib/mymalloc.h"
 #include "fw/fw_pk.h"
 #include "textim_arg.h"
 #include "conkbd.h"
+#include "fepbar.h"
+#include "fepmain.h"
+#include "skbcore.h"
 #include "gfx/font.h"
 #include "gfx/pltm.h"
 #include "lib/ccc.h"
@@ -41,50 +42,76 @@
 #include "app/systemparam.h"
 #include "app/gettext.h"
 
-/* The four known differences between the Unicode mappings of Shift-JIS and
-   CP932 (WAVE DASH / FULLWIDTH TILDE, MINUS SIGN / FULLWIDTH HYPHEN-MINUS,
-   CENT SIGN and POUND SIGN, each in both forms), terminated by
-   {0xffff, 0xffff}. Read by PadDispatch. */
+/* The characters whose Unicode mappings differ between Shift-JIS and CP932 (WAVE DASH, MINUS SIGN, CENT SIGN,
+ * POUND SIGN), replaced in the text from the IME by the CP932 form. Terminated by {0xffff, 0xffff}. */
 struct DirtyChar {
 	unsigned short from;
 	unsigned short to;
 };
 extern "C" {
-DirtyChar dirtyChars[5] = { { 0x301c, 0xff5e }, { 0x2212, 0xff0d }, { 0x00a2, 0xffe0 }, { 0x00a3, 0xffe1 },
-	{ 0xffff, 0xffff } };
+DirtyChar dirtyChars[5] = {
+	{ 0x301c, 0xff5e },
+	{ 0x2212, 0xff0d },
+	{ 0x00a2, 0xffe0 },
+	{ 0x00a3, 0xffe1 },
+	{ 0xffff, 0xffff },
+};
 }
 
-static int g_atokModeOn = 0;          /* from SysOption, set in Init */
-static int g_flagsCopy = 0;      /* flags saved by Open, read back by the teardown */
-static int g_openRefCount = 0;   /* > 0 -> IsOpened */
+/* Bits of SystemParam::padhelp_onoff: the pad buttons whose help is shown. */
+#define PADHELP_CIRCLE 0x1
+#define PADHELP_CROSS 0x2
+#define PADHELP_TRIANGLE 0x4
+#define PADHELP_SQUARE 0x8
+
+/* User data of a client object: its destroy callback is set. */
+#define USERDATA_TDCS 0x53434454 /* "TDCS" */
+
+#define HOOK_DESTROY 1 /* callback type of Hook::SetCallback */
+
+#define MAX_CHARS 256 /* the characters of Open */
+
+/* Repeat of the USB keyboard for the three choices of the system settings, in ms. */
+#define KBD_DELAY_SHORT 300
+#define KBD_DELAY_NORMAL 500
+#define KBD_DELAY_LONG 800
+#define KBD_PERIOD_FAST 30
+#define KBD_PERIOD_NORMAL 55
+#define KBD_PERIOD_SLOW 90
+
+#define SE_VOLUME 28 /* of the sound effects; Enter plays at half */
+
+static int g_atokModeOn = 0;        /* unused, but part of the layout */
+static int g_openFlags = 0;         /* flags of the last Open */
+static int g_closedPadCalls = 0;    /* calls of Pad after Close for which IsOpened still holds */
 /* Conversion buffers of PadDispatch, one per client type. Each buffer is
-   held in two globals, a char * and a short *, set to the same pointer. */
+ * held in two globals, a char * and a short *, set to the same pointer. */
 static unsigned char *g_cnvBufA = 0;
 static short *g_cnvChrA = 0;
 static unsigned char *g_cnvBufB = 0;
 static short *g_cnvChrB = 0;
 
-static int s_initialised;
+static int s_initialized;
 static int s_stopped;          /* 1 after Stop(), 0 after Restart() */
 static int s_opened;           /* between Open() and Close() */
-static int s_skbShown;         /* software keyboard on, restored on Shutdown */
-static int s_skbQwerty;        /* software keyboard layout */
+static int s_skbShown;         /* the software keyboard is shown; kept across opens, saved to the system ini */
+static int s_skbQwerty;        /* the ABC keyboard is QWERTY; the same */
 
 static vector<TextIM_ReturnMessage_t> g_padQueue;
 
 static Object *g_clientObj;
 static void (*g_notify)(bool, const string &);
-static bool g_notifyFlag;
+static bool g_accepted; /* passed to g_notify: the text was entered, not canceled */
 
 /* Current software keyboard rectangle (x, y, w, h). */
 struct SkbRect {
 	int x, y, w, h;
 } __attribute__((aligned(16)));
 static SkbRect g_skbRect;
-static unsigned short g_codes[257];
-static int g_openFlag;
-static int g_valA;
-static int g_valB;
+static unsigned short g_chars[MAX_CHARS + 1]; /* the characters of Open, 0-terminated */
+static int g_charsAllowOnly;                  /* g_chars are the only ones allowed, not forbidden */
+static int g_lengthUnit;                      /* TEXTIM_LENGTH_* */
+static int g_maxLength;
 static pthread_mutex_t g_padMutex;
 
 static int KbdDelayFromSetting(int mode);
@@ -92,10 +119,9 @@ static int KbdRateFromSetting(int mode);
 
 static void SetPadHelpStrings();
 
+static void UpdatePadHelp();
 
-static void DrawHelperA();
-
-/* The first argument (the client handle) is ignored. */
+/* Allocator of the GS packet buffers; align is not used. */
 static int ResTexAlloc(int align, int size)
 {
 	(void)align;
@@ -117,8 +143,7 @@ static int ResTexAddDma(int buf, int n)
 	return fwPkAddDmaChain_withRef((void *)buf, n);
 }
 
-/* The four ints pass through unchanged; the other five arguments of Create
-   are constants or the last two parameters. */
+/* The setImage callback: makes a texture of an image. */
 static int ResTexCreate(int w, int h, int fmt, int d, void *pixels, void *clut)
 {
 	return Texture::Create(w, h, fmt, d, 1, pixels, clut, false, false);
@@ -137,9 +162,8 @@ static unsigned int ResUcs2Len(const short *s)
 	}
 }
 
-/* Producer of the return message queue (the cfg+28 callback). A type-2
-   message carries text owned by the caller, so its UCS-2 string is duplicated
-   before queueing; the consumer (TextIM::Pad) frees it. */
+/* The sendBack callback: queues a message for TextIM::Pad. The text of a TEXTIM_RET_TEXT message belongs to
+ * the IME, so the queue gets a copy, which TextIM::Pad frees. */
 static void ImPostMessage(void *p)
 {
 	TextIM_ReturnMessage_t *msg = (TextIM_ReturnMessage_t *)p;
@@ -159,15 +183,13 @@ static void ImPostMessage(void *p)
 	pthread_mutex_unlock(&g_padMutex);
 }
 
-/* Consumer of the queue: delivers the front message to the client. Only types
-   2, 3 and 4 have a body; type 2 is written twice, once per client type (same
-   conversion and key chain, different buffers, vtable slots and action
-   codes). */
+/* Delivers a message of the IME: text and editing keys to the client (a TextField or a SimpleTextEdit),
+ * sounds to the sound driver, and the keyboard rectangle to g_skbRect. */
 static void PadDispatch(TextIM_ReturnMessage_t *m)
 {
 	TextField *pa = dynamic_cast<TextField *>(g_clientObj);
 	SimpleTextEdit *pb = dynamic_cast<SimpleTextEdit *>(g_clientObj);
-	/* entries of dirtyChars without the terminator */
+	/* Entries of dirtyChars without the terminator */
 	int nDirty = sizeof(dirtyChars) / sizeof(dirtyChars[0]) - 1;
 
 	switch (m->type) {
@@ -203,13 +225,13 @@ static void PadDispatch(TextIM_ReturnMessage_t *m)
 			} else if (g_cnvBufA[0] == TEXTIM_CHAR_RIGHT && g_cnvBufA[1] == 0) {
 				pa->Action(TextField::AC_NextChar_);
 			} else if (g_cnvBufA[0] == TEXTIM_CHAR_ENTER && g_cnvBufA[1] == 0) {
-				g_notifyFlag = true;
+				g_accepted = true;
 				TextIM::Close();
 			} else if (g_cnvBufA[0] == TEXTIM_CHAR_ESCAPE && g_cnvBufA[1] == 0) {
-				g_notifyFlag = false;
+				g_accepted = false;
 				TextIM::Close();
 			} else if (g_cnvBufA[0] == TEXTIM_CHAR_SHIFT_ENTER && g_cnvBufA[1] == 0) {
-				g_notifyFlag = true;
+				g_accepted = true;
 				TextIM::Close();
 			} else if (g_cnvBufA[0] == TEXTIM_CHAR_UP && g_cnvBufA[1] == 0) {
 			} else if (g_cnvBufA[0] == TEXTIM_CHAR_DOWN && g_cnvBufA[1] == 0) {
@@ -226,16 +248,16 @@ static void PadDispatch(TextIM_ReturnMessage_t *m)
 					short *one = buf;
 					int found;
 
-					if ((unsigned short)*q < 32)
+					if ((unsigned short)*q < ' ')
 						continue;
 					found = 0;
-					for (short *c = (short *)g_codes; *c; c++) {
+					for (short *c = (short *)g_chars; *c; c++) {
 						if (*q == *c) {
 							found = 1;
 							break;
 						}
 					}
-					if (found ? !g_openFlag : g_openFlag)
+					if (found ? !g_charsAllowOnly : g_charsAllowOnly)
 						continue;
 					memset(one, 0, sizeof(buf));
 					buf[0] = *q;
@@ -270,18 +292,18 @@ static void PadDispatch(TextIM_ReturnMessage_t *m)
 			} else if (g_cnvBufB[0] == TEXTIM_CHAR_RIGHT && g_cnvBufB[1] == 0) {
 				pb->Action(SimpleTextEdit::AC_NEXT_CHAR);
 			} else if (g_cnvBufB[0] == TEXTIM_CHAR_ENTER && g_cnvBufB[1] == 0) {
-				if (!TextIM_SkbCheckPressR1() && !(TextIM_CheckModeKey() & 0x400)) {
-					g_notifyFlag = true;
+				if (!TextIM_SkbCheckPressR1() && !(TextIM_CheckModeKey() & FEP_KEY_SHIFT)) {
+					g_accepted = true;
 					pb->Action(SimpleTextEdit::AC_NEW_LINE);
 				} else {
-					g_notifyFlag = true;
+					g_accepted = true;
 					TextIM::Close();
 				}
 			} else if (g_cnvBufB[0] == TEXTIM_CHAR_SHIFT_ENTER && g_cnvBufB[1] == 0) {
-				g_notifyFlag = true;
+				g_accepted = true;
 				TextIM::Close();
 			} else if (g_cnvBufB[0] == TEXTIM_CHAR_ESCAPE && g_cnvBufB[1] == 0) {
-				g_notifyFlag = false;
+				g_accepted = false;
 				TextIM::Close();
 			} else if (g_cnvBufB[0] == TEXTIM_CHAR_UP && g_cnvBufB[1] == 0) {
 				pb->Action(SimpleTextEdit::AC_PREV_LINE);
@@ -303,16 +325,16 @@ static void PadDispatch(TextIM_ReturnMessage_t *m)
 					short *one = buf;
 					int found;
 
-					if ((unsigned short)*q < 32)
+					if ((unsigned short)*q < ' ')
 						continue;
 					found = 0;
-					for (short *c = (short *)g_codes; *c; c++) {
+					for (short *c = (short *)g_chars; *c; c++) {
 						if (*q == *c) {
 							found = 1;
 							break;
 						}
 					}
-					if (found ? !g_openFlag : g_openFlag)
+					if (found ? !g_charsAllowOnly : g_charsAllowOnly)
 						continue;
 					memset(one, 0, sizeof(buf));
 					buf[0] = *q;
@@ -325,10 +347,10 @@ static void PadDispatch(TextIM_ReturnMessage_t *m)
 
 	case TEXTIM_RET_SOUND:
 		if (m->u.value == TEXTIM_SE_ENTER)
-			SetSeVolume(14);
+			SetSeVolume(SE_VOLUME / 2);
 		else
-			SetSeVolume(28);
-		sceSdRemote(1, 5424, 1, m->u.value);
+			SetSeVolume(SE_VOLUME);
+		sceSdRemote(1, 5424, 1, m->u.value); /* plays a sound effect */
 		break;
 
 	case TEXTIM_RET_SKBRECT:
@@ -358,10 +380,7 @@ static int ResGetTextRect(int halfW, int fullW, PLTM_String *str)
 	return PLTM_GetTextRect(Font::Get(0), halfW, fullW, str);
 }
 
-/*
- * Builds on the stack the 156-byte configuration the IME module receives
- * (callbacks of this file, constants and SysOption fields) and starts it.
- */
+/* Starts the IME with the callbacks of this file and the system settings. */
 static void ImSetup()
 {
 	TextIM_ArgTable cfg;
@@ -373,14 +392,15 @@ static void ImSetup()
 	cfg.scaleX = (float)SysOption.getResWidth() / 640.0f;
 	cfg.scaleY = (float)SysOption.getResHeight() / 448.0f;
 	cfg.flags = 0;
+	/* The ATOK key binding enables both drags, and TextIM_Init takes any flag as the ATOK key map */
 	if (SysOption.getAtokKeyBind() == 1)
-		cfg.flags = 3;
+		cfg.flags = TEXTIM_FLAG_DRAG_SKB | TEXTIM_FLAG_DRAG_BAR;
 	cfg.repeatTime1 = 500;
 	cfg.repeatTime2 = 50;
 	cfg.kbdDelay = KbdDelayFromSetting(SysOption.getKeyboardRepeatWait());
 	cfg.kbdRate = KbdRateFromSetting(SysOption.getKeyboardRepeatSpeed());
 	cfg.dragThreshold = 20;
-	cfg.keepFocus = 0;
+	cfg.focusFollowsMouse = 0;
 	cfg.alloc = malloc;
 	cfg.memalign = memalign;
 	cfg.free = free;
@@ -395,7 +415,7 @@ static void ImSetup()
 	cfg.newString = PLTM_CreateStringFromUtf8;
 	cfg.newString2 = PLTM_CreateStringFromUtf8_2;
 	cfg.destroyString = PLTM_DestroyString;
-	/* the library passes the same ten words with its own layout */
+	/* The IME passes the same ten words with its own types */
 	cfg.drawString = (void *(*)(long long, long long, long long, int, int, void *, void *))ResDrawString;
 	cfg.getTextRect = ResGetTextRect;
 	cfg.screen.maxX = SysOption.getResWidth();
@@ -414,52 +434,49 @@ static void ImSetup()
 	s_opened = 0;
 	g_clientObj = 0;
 	g_padQueue.erase(g_padQueue.begin(), g_padQueue.end());
-	memset(g_codes, 0, sizeof(g_codes));
-	g_openFlag = 0;
+	memset(g_chars, 0, sizeof(g_chars));
+	g_charsAllowOnly = 0;
 	if (TextIM_Init(&cfg)) {
 		TextIM_Create(0);
 		TextIM_SkbMove(95, 140, 1);
 		TextIM_SkbMoveModebar(cfg.screen.maxX, cfg.screen.maxY, 1);
 		TextIM_SkbClose();
 		TextIM_SetKanalock(SysOption.getAtokMode());
-		s_initialised = 1;
+		s_initialized = 1;
 	} else {
-		s_initialised = 0;
+		s_initialized = 0;
 	}
 }
 
-/* Key repeat delay for the setting 0/2/other: 300/800/500. */
 static int KbdDelayFromSetting(int mode)
 {
-	int v = 500;
+	int v = KBD_DELAY_NORMAL;
 
 	if (mode == 0)
-		v = 300;
+		v = KBD_DELAY_SHORT;
 	else if (mode == 2)
-		v = 800;
+		v = KBD_DELAY_LONG;
 	return v;
 }
 
-/* Key repeat rate for the setting 0/2/other: 30/90/55. */
 static int KbdRateFromSetting(int mode)
 {
-	int v = 55;
+	int v = KBD_PERIOD_NORMAL;
 
 	if (mode == 0)
-		v = 30;
+		v = KBD_PERIOD_FAST;
 	else if (mode == 2)
-		v = 90;
+		v = KBD_PERIOD_SLOW;
 	return v;
 }
 
-/* Real teardown of the IME while it is still initialised: restores the
-   keyboard settings, writes the system ini and destroys the IME layers. */
+/* Saves the keyboard settings to the system ini and shuts the IME down. */
 static void ImTeardown()
 {
-	if (s_initialised) {
-		s_initialised = 0;
+	if (s_initialized) {
+		s_initialized = 0;
 		syscnf_setKbdOnOff(s_skbShown);
-		if (!(g_flagsCopy & 1))
+		if (!(g_openFlags & TEXTIM_LOCK_KEYBOARD))
 			syscnf_setKbdQwerty(s_skbQwerty);
 		systemini_write(0, 0);
 		TextIM_SkbClose();
@@ -467,12 +484,12 @@ static void ImTeardown()
 		TextIM_Destroy();
 		TextIM_Destroy_noreuse();
 	}
-	SetSeVolume(28);
+	SetSeVolume(SE_VOLUME);
 }
 
 void TextIM::Init()
 {
-	s_initialised = 0;
+	s_initialized = 0;
 	LockUsbKB(0);
 	g_atokModeOn = SysOption.getAtokMode() != 0;
 	s_skbShown = SysOption.getSoftkbOnOff() != 0;
@@ -489,43 +506,39 @@ void TextIM::Init()
 void TextIM::Shutdown()
 {
 	TextIM_Destroy0();
-	s_initialised = 0;
+	s_initialized = 0;
 }
 
-/* Variant of the limit check that asks the client instead of the message
-   counters: same three-way choice on g_valA, but the current length comes from
-   the Object through GetOption ('UTF8', 'LEN '). */
-static void ImCheckLimitClient(TextField::CallData_ModifyVerify *m)
+/* Modify-verify callback of a TextField: rejects an insertion past the length limit of Open. */
+static void CheckLimitTextField(TextField::CallData_ModifyVerify *m)
 {
-	switch (g_valA) {
-	case 0: {
+	switch (g_lengthUnit) {
+	case TEXTIM_LENGTH_BYTES: {
 		string s;
 
-		m->editor->GetOption(0x38465455, s);
+		m->editor->GetOption(OPT_UTF8, s);
 		unsigned int n = sceCccStrlenUTF16((unsigned short *)m->data) * 4 + 1;
 		char *q = (char *)malloc(n);
 		sceCccUTF16toUTF8((unsigned char *)q, n, (unsigned short *)m->data);
 		unsigned int len = strlen(q);
 		free(q);
-		if (g_valB < s.size() + len + 1)
+		if (g_maxLength < s.size() + len + 1)
 			m->allow = 0;
 		break;
 	}
-	case 1: {
+	case TEXTIM_LENGTH_CHARS: {
 		int n = 0;
 
-		m->editor->GetOption(0x204E454C, n, 1);
-		if (g_valB < n + ResUcs2Len((const short *)m->data))
+		m->editor->GetOption(OPT_LEN, n, 1);
+		if (g_maxLength < n + ResUcs2Len((const short *)m->data))
 			m->allow = 0;
 		break;
 	}
 	}
 }
 
-/* Checks whether the message fits the character budget and clears the result
-   if it does not. g_valA selects the unit (0 = UTF-8 bytes, 1 = UCS-2
-   characters) and g_valB is the limit. */
-static void ImCheckLimit(SimpleTextEdit::CallData_ModifyVerify *m)
+/* Modify-verify callback of a SimpleTextEdit: rejects an edit past the length limit of Open, and pasting. */
+static void CheckLimitTextEdit(SimpleTextEdit::CallData_ModifyVerify *m)
 {
 	switch (m->option) {
 	case 1:
@@ -535,26 +548,26 @@ static void ImCheckLimit(SimpleTextEdit::CallData_ModifyVerify *m)
 		m->allow = 1;
 		break;
 
-	case 0:
-		switch (g_valA) {
-		case 0:
-			if (g_valB < m->textBytes + 2)
+	case STE_VERIFY_NEW_LINE:
+		switch (g_lengthUnit) {
+		case TEXTIM_LENGTH_BYTES:
+			if (g_maxLength < m->textBytes + 2)
 				m->allow = 0;
 			break;
-		case 1:
-			if (g_valB < m->textLength + 1)
+		case TEXTIM_LENGTH_CHARS:
+			if (g_maxLength < m->textLength + 1)
 				m->allow = 0;
 			break;
 		}
 		break;
 
-	case 5:
+	case STE_VERIFY_PASTE:
 		m->allow = 0;
 		break;
 
-	case 6:
-		switch (g_valA) {
-		case 0: {
+	case STE_VERIFY_UCS2:
+		switch (g_lengthUnit) {
+		case TEXTIM_LENGTH_BYTES: {
 			if (!m->data) {
 				m->allow = 0;
 				return;
@@ -568,34 +581,34 @@ static void ImCheckLimit(SimpleTextEdit::CallData_ModifyVerify *m)
 			sceCccUTF16toUTF8((unsigned char *)q, n, (unsigned short *)m->data);
 			unsigned int len = strlen(q);
 			free(q);
-			if (g_valB < m->textBytes + len + 1)
+			if (g_maxLength < m->textBytes + len + 1)
 				m->allow = 0;
 			return;
 		}
-		case 1:
+		case TEXTIM_LENGTH_CHARS:
 			if (!m->data) {
 				m->allow = 0;
 				return;
 			}
-			if (g_valB < m->textLength + ResUcs2Len((const short *)m->data))
+			if (g_maxLength < m->textLength + ResUcs2Len((const short *)m->data))
 				m->allow = 0;
 			return;
 		}
-		/* g_valA outside both modes: same as case 7; falls through */
+		/* Another unit falls through to the UTF-8 check */
 
-	case 7:
-		switch (g_valA) {
-		case 0: {
+	case STE_VERIFY_UTF8:
+		switch (g_lengthUnit) {
+		case TEXTIM_LENGTH_BYTES: {
 			if (!m->data) {
 				m->allow = 0;
 				break;
 			}
 			unsigned int len = strlen((const char *)m->data);
-			if (g_valB < m->textBytes + len + 1)
+			if (g_maxLength < m->textBytes + len + 1)
 				m->allow = 0;
 			break;
 		}
-		case 1: {
+		case TEXTIM_LENGTH_CHARS: {
 			if (!m->data) {
 				m->allow = 0;
 				break;
@@ -609,7 +622,7 @@ static void ImCheckLimit(SimpleTextEdit::CallData_ModifyVerify *m)
 			sceCccUTF8toUTF16((unsigned short *)q, n, (unsigned char *)m->data);
 			unsigned int len2 = ResUcs2Len(q);
 			free(q);
-			if (g_valB < m->textLength + len2)
+			if (g_maxLength < m->textLength + len2)
 				m->allow = 0;
 			break;
 		}
@@ -618,20 +631,21 @@ static void ImCheckLimit(SimpleTextEdit::CallData_ModifyVerify *m)
 	}
 }
 
-/* Closes the IME only if the given object is the one using it. */
-static void UnkCloseIfOwner(Hook *o, void *, void *)
+/* Destroy callback of a client object: closes the IME if the object is the one using it. */
+static void CloseIfOwner(Hook *o, void *, void *)
 {
 	if (o == g_clientObj)
 		TextIM::Close();
 }
 
-/* Opens the IME for a client object: obj is the client, notify the callback
-   called with g_notifyFlag on close. */
-int TextIM::Open(Object *obj, void (*notify)(bool, const string &), int kind, int sub, int flags, int valA,
-    unsigned int valB, int *codes, bool split, unsigned int *extra)
+/* Opens the IME on a TextField or SimpleTextEdit: notify gets the text when the IME closes. chars (0-terminated)
+ * are the only characters allowed, or with allowOnly false the forbidden ones; disabledKeys (0-terminated, at
+ * most 15) are SKB_CODE_* keys to grey out. */
+int TextIM::Open(Object *obj, void (*notify)(bool, const string &), int keyboard, int inputMode, int flags,
+    int lengthUnit, unsigned int maxLength, int *chars, bool allowOnly, unsigned int *disabledKeys)
 {
 	ImSetup();
-	if (!s_initialised)
+	if (!s_initialized)
 		return 0;
 
 	g_clientObj = obj;
@@ -640,132 +654,135 @@ int TextIM::Open(Object *obj, void (*notify)(bool, const string &), int kind, in
 	TextField *pa = dynamic_cast<TextField *>(obj);
 	SimpleTextEdit *pb = dynamic_cast<SimpleTextEdit *>(g_clientObj);
 	if (pa) {
-		pa->SetModifyVerifyCallback(ImCheckLimitClient);
+		pa->SetModifyVerifyCallback(CheckLimitTextField);
 	} else if (pb) {
-		pb->SetModifyVerifyCallback(ImCheckLimit);
+		pb->SetModifyVerifyCallback(CheckLimitTextEdit);
 		TextIM_SkbMove(60, 165, 1);
 	}
 
-	if (!g_clientObj->GetUserData(0x53434454)) {
-		g_clientObj->SetUserData(0x53434454, (void *)1);
-		g_clientObj->SetCallback(1, UnkCloseIfOwner, 0);
+	if (!g_clientObj->GetUserData(USERDATA_TDCS)) {
+		g_clientObj->SetUserData(USERDATA_TDCS, (void *)1);
+		g_clientObj->SetCallback(HOOK_DESTROY, CloseIfOwner, 0);
 	}
 	TextIM_SkbHide();
 
-	static SkbCodeList g_list;
-	static SkbCodeList *g_listPtr;
-	static int g_items[256][10];
-	int *p = codes;
-	memset(g_items, 0, sizeof(g_items));
-	memset(g_codes, 0, sizeof(g_codes));
+	static SkbCodeList s_charList;
+	static SkbCodeList *s_keyList; /* s_charList once it holds disabled keys */
+	static int s_charItems[MAX_CHARS][SKB_CODE_SEQ_LEN];
+	int *p = chars;
+	memset(s_charItems, 0, sizeof(s_charItems));
+	memset(g_chars, 0, sizeof(g_chars));
 
 	int n = 0;
-	while (*p != 0 && n < 256) {
-		g_items[n][0] = *p;
-		g_codes[n] = (unsigned short)*p;
+	while (*p != 0 && n < MAX_CHARS) {
+		s_charItems[n][0] = *p;
+		g_chars[n] = (unsigned short)*p;
 		n++;
 		p++;
 	}
 
-	if (extra == 0) {
-		if (kind == 4 && sub == 1 && flags == 19) {
-			g_items[n][0] = 11;
+	if (disabledKeys == 0) {
+		if (keyboard == TEXTIM_KEYBOARD_QWERTY && inputMode == TEXTIM_INPUT_DIRECT
+		    && flags == (TEXTIM_LOCK_KEYBOARD | TEXTIM_LOCK_INPUT_MODE | TEXTIM_KANA_LOCK_FIXED)) {
+			s_charItems[n][0] = SKB_CODE_KANA;
 			n++;
-			g_listPtr = &g_list;
-			g_items[n][0] = 13;
+			s_keyList = &s_charList;
+			s_charItems[n][0] = SKB_CODE_ABC_QWERTY;
 			n++;
-		} else if (flags & 0xc0) {
-			g_items[n][0] = 11;
+		} else if (flags & (TEXTIM_HALF_WIDTH | TEXTIM_FULL_WIDTH)) {
+			s_charItems[n][0] = SKB_CODE_KANA;
 			n++;
-			g_listPtr = &g_list;
+			s_keyList = &s_charList;
 		}
 	} else {
-		g_listPtr = &g_list;
+		s_keyList = &s_charList;
 		int j = 0;
-		while (extra[j] != 0 && j < 15) {
-			g_items[n][0] = extra[j];
+		while (disabledKeys[j] != 0 && j < 15) {
+			s_charItems[n][0] = disabledKeys[j];
 			n++;
 			j++;
 		}
 	}
-	g_list.count = n;
-	g_list.seq = g_items;
+	s_charList.count = n;
+	s_charList.seq = s_charItems;
 
-	g_valA = valA;
-	g_valB = valB;
+	g_lengthUnit = lengthUnit;
+	g_maxLength = maxLength;
 	int mode;
-	if (split) {
-		g_openFlag = 1;
-		TextIM_SkbOpen(0, &g_list, g_listPtr);
+	if (allowOnly) {
+		g_charsAllowOnly = 1;
+		TextIM_SkbOpen(0, &s_charList, s_keyList);
 	} else {
-		g_openFlag = 0;
-		TextIM_SkbOpen(&g_list, 0, g_listPtr);
+		g_charsAllowOnly = 0;
+		TextIM_SkbOpen(&s_charList, 0, s_keyList);
 	}
 	mode = 0;
 
-	switch (kind) {
-	case 0:
+	/* mode: the button of the mode bar (hiragana, katakana, ABC, numbers, symbols) */
+	switch (keyboard) {
+	case TEXTIM_KEYBOARD_DEFAULT:
 		break;
-	case 1:
+	case TEXTIM_KEYBOARD_HIRAGANA:
 		mode = 0;
 		TextIM_SkbChangeMode(0, -1);
 		break;
-	case 2:
+	case TEXTIM_KEYBOARD_KATAKANA:
 		mode = 1;
 		TextIM_SkbChangeMode(1, -1);
 		break;
-	case 3:
+	case TEXTIM_KEYBOARD_ABC:
 		mode = 2;
 		TextIM_SkbChangeMode(2, 0);
 		break;
-	case 4:
+	case TEXTIM_KEYBOARD_QWERTY:
 		mode = 2;
 		TextIM_SkbChangeMode(2, 1);
 		break;
-	case 5:
+	case TEXTIM_KEYBOARD_NUMBERS:
 		mode = 3;
 		TextIM_SkbChangeMode(3, -1);
 		break;
-	case 6:
+	case TEXTIM_KEYBOARD_SYMBOLS:
 		mode = 4;
 		TextIM_SkbChangeMode(4, -1);
 		break;
-	case 7:
+	case TEXTIM_KEYBOARD_ALPHANUMERIC:
 		TextIM_SetKbdCombinationType(1);
 		break;
 	}
 
-	if (sub != 0) {
-		if (sub >= 0) {
-			if (sub < 12)
-				TextIM_SetInputMode(sub - 2);
+	if (inputMode != TEXTIM_INPUT_DEFAULT) {
+		if (inputMode >= 0) {
+			if (inputMode < TEXTIM_INPUT_COUNT)
+				TextIM_SetInputMode(inputMode - TEXTIM_INPUT_HIRAGANA);
 		}
 	}
 
-	g_flagsCopy = flags;
-	if (SysOption.getAtokMode() == 1 && sub != 1) {
-		flags |= 8;
-		if (sub == 0)
-			TextIM_SetInputMode(0);
+	g_openFlags = flags;
+	if (SysOption.getAtokMode() == 1 && inputMode != TEXTIM_INPUT_DIRECT) {
+		flags |= TEXTIM_KANA_LOCK;
+		if (inputMode == TEXTIM_INPUT_DEFAULT)
+			TextIM_SetInputMode(FEPBAR_MODE_HIRAGANA);
 		TextIM_SetKanamode(1);
 	}
-	TextIM_SetKanalock(((unsigned int)flags >> 3) & 1);
-	TextIM_SetKanalockFix(((unsigned int)flags >> 4) & 1);
+	TextIM_SetKanalock((flags & TEXTIM_KANA_LOCK) != 0);
+	TextIM_SetKanalockFix((flags & TEXTIM_KANA_LOCK_FIXED) != 0);
 
-	int t = (kind == 3 || kind == 4);
-	int b5 = (flags & 0x20) != 0;
-	if (flags & 0x40)
-		t = 1;
-	else if (flags & 0x80)
-		t = 2;
-	TextIM_SetSoftkbdFixinput(b5, t);
-	TextIM_SetModeLock(((unsigned int)flags >> 1) & 1, flags & 1);
+	/* 0: the width key free, 1: half width, 2: full width */
+	int width = (keyboard == TEXTIM_KEYBOARD_ABC || keyboard == TEXTIM_KEYBOARD_QWERTY);
+	int fixedInput = (flags & TEXTIM_FIXED_INPUT) != 0;
+	if (flags & TEXTIM_HALF_WIDTH)
+		width = 1;
+	else if (flags & TEXTIM_FULL_WIDTH)
+		width = 2;
+	TextIM_SetSoftkbdFixinput(fixedInput, width);
+	TextIM_SetModeLock((flags & TEXTIM_LOCK_INPUT_MODE) != 0, flags & TEXTIM_LOCK_KEYBOARD);
 
-	if (!(flags & 1))
+	if (!(flags & TEXTIM_LOCK_KEYBOARD))
 		TextIM_SkbChangeMode(mode, s_skbQwerty);
 
 	TextIM_SkbResetCursorpos();
-	if (s_skbShown != 0 || (flags & 4) != 0)
+	if (s_skbShown != 0 || (flags & TEXTIM_SHOW_KEYBOARD) != 0)
 		TextIM_SkbShow();
 	else
 		TextIM_SkbHide();
@@ -776,23 +793,22 @@ int TextIM::Open(Object *obj, void (*notify)(bool, const string &), int kind, in
 	TextIM_SkbGetMode(&px, &py);
 	SetPadHelpStrings();
 	s_opened = 1;
-	g_notifyFlag = false;
+	g_accepted = false;
 	LockUsbKB(1);
-	sceSdRemote(1, 5424, 1, 30);
+	sceSdRemote(1, 5424, 1, TEXTIM_SE_HELP);
 	return 1;
 }
 
-/* Reports the client text through its GetOption (slot 12) to the notify
-   callback, saves the keyboard state and tears the IME down. */
+/* Passes the text of the client to the notify callback, saves the keyboard state and shuts the IME down. */
 void TextIM::Close()
 {
 	LockUsbKB(0);
-	if (!s_initialised)
+	if (!s_initialized)
 		return;
 	if (g_notify && g_clientObj) {
 		string s;
-		g_clientObj->GetOption(0x38465455, s);
-		g_notify(g_notifyFlag, s);
+		g_clientObj->GetOption(OPT_UTF8, s);
+		g_notify(g_accepted, s);
 	}
 	g_clientObj = 0;
 	s_opened = 0;
@@ -802,7 +818,7 @@ void TextIM::Close()
 	s_skbQwerty = sub != 0;
 	TextIM_SkbClose();
 	ImTeardown();
-	g_openRefCount = 2;
+	g_closedPadCalls = 2;
 }
 
 void TextIM::Stop()
@@ -816,7 +832,7 @@ void TextIM::Restart()
 }
 
 /* Position of the object in the scene window, scaled to window coordinates. */
-static vec4 DrawHelperB(Object *o)
+static vec4 GetClientPos(Object *o)
 {
 	int sw, sh, sd;
 	int rx, ry, rw, rh;
@@ -830,8 +846,8 @@ static vec4 DrawHelperB(Object *o)
 	return r;
 }
 
-/* Point (a, b) scaled from screen to window coordinates. */
-static FepRect DrawHelperC(Object *o, int a, int b)
+/* Point (x, y) scaled from screen to window coordinates. */
+static FepRect ScreenToWindow(Object *o, int x, int y)
 {
 	FepRect r;
 	int sw, sh, sd;
@@ -839,8 +855,8 @@ static FepRect DrawHelperC(Object *o, int a, int b)
 
 	GetSceneWindow(o)->GetScreen(sw, sh, sd);
 	GetSceneWindow(o)->GetRect(rt, rt, rw, rh);
-	r.x = a * rw / sw;
-	r.y = b * rh / sh;
+	r.x = x * rw / sw;
+	r.y = y * rh / sh;
 	return r;
 }
 
@@ -849,38 +865,37 @@ void TextIM::Draw()
 {
 	/* last drawn state */
 	static int s_lastHasWidth;
-	static FepRect s_lastTextRect;
+	static FepRect s_lastTextRect; /* unused, but part of the layout */
 
 	SimpleTextEdit *px = dynamic_cast<SimpleTextEdit *>(g_clientObj);
 
-	if (s_initialised && !s_stopped) {
+	if (s_initialized && !s_stopped) {
 		myUsbKeyboard_Clear();
 		if (g_clientObj) {
-			DrawHelperA();
-			vec4 rc = DrawHelperB(g_clientObj);
+			UpdatePadHelp();
+			vec4 rc = GetClientPos(g_clientObj);
 			FepRect pre;
 			FepRect text;
 			int sx, sy, room;
 			int cols, preeditX, hasWidth, curX, curY;
 
-			/* once the position is read, rc is reused as the text rectangle
-			   (TextIM_GetTextRect rewrites it, s_lastTextRect keeps it) */
+			/* Once the position is read, rc holds the text rectangle */
 			FepRect *textRect = (FepRect *)&rc;
 			sx = (int)rc.x;
 			sy = (int)rc.y;
-			g_clientObj->GetOption(0x20343657, cols, 1);
+			g_clientObj->GetOption(OPT_W64, cols, 1);
 			cols = cols / 64;
 			TextIM_MakeDrawPreedit(&preeditX, &pre, 0);
 			TextIM_GetTextRect(textRect, &hasWidth);
 			if (hasWidth != s_lastHasWidth)
-				g_clientObj->SetOption(0x57535243, hasWidth == 0, 1);
-			g_clientObj->GetOption(0x34365843, curX, 1);
+				g_clientObj->SetOption(OPT_CRSW, hasWidth == 0, 1);
+			g_clientObj->GetOption(OPT_CX64, curX, 1);
 			if (px)
-				g_clientObj->GetOption(0x34365943, curY, 1);
+				g_clientObj->GetOption(OPT_CY64, curY, 1);
 			else
 				curY = 0;
 
-			FepRect rect = DrawHelperC(g_clientObj, curX, curY);
+			FepRect rect = ScreenToWindow(g_clientObj, curX, curY);
 			text = rect;
 			curX = (int)text.x;
 			curY = (int)text.y;
@@ -915,10 +930,10 @@ void TextIM::Draw()
 
 int TextIM::IsOpened()
 {
-	if (g_openRefCount > 0)
+	if (g_closedPadCalls > 0)
 		return 1;
 	int result = 0;
-	if (s_initialised)
+	if (s_initialized)
 		result = s_opened != 0;
 	return result;
 }
@@ -928,11 +943,10 @@ Object *TextIM::GetClientObject()
 	return g_clientObj;
 }
 
-/* Forwards the pad code to TextIM_SendMessage (type 0), then drains the
-   return message queue, delivering each message with PadDispatch. */
+/* Passes the pad buttons to the IME, then delivers the messages it sent back. */
 void TextIM::Pad(unsigned short pad)
 {
-	if (s_initialised && !s_stopped) {
+	if (s_initialized && !s_stopped) {
 		TextIMMsg msg;
 		msg.type = TEXTIM_MSG_PAD;
 		if (s_opened)
@@ -958,8 +972,8 @@ void TextIM::Pad(unsigned short pad)
 			pthread_mutex_unlock(&g_padMutex);
 		}
 	}
-	if (g_openRefCount > 0)
-		g_openRefCount--;
+	if (g_closedPadCalls > 0)
+		g_closedPadCalls--;
 }
 
 void TextIM::GetSkbRect(int &x, int &y, int &w, int &h)
@@ -998,8 +1012,7 @@ static const char *g_keymaps[] = {
 	"/usr/lib/kbd/keymaps/i386/qwerty/cf.kmap.gz",
 };
 
-/* Not IME code: runs /bin/loadkeys on the keymap chosen in SysOption and
-   waits for the child. */
+/* Loads the console keymap of the keyboard type chosen in the system settings. */
 void TextIM::UpdateKeyboardType()
 {
 	int status;
@@ -1016,21 +1029,21 @@ void TextIM::UpdateKeyboardType()
 void TextIM::UpdateKbdRate(int type, int mode)
 {
 	Stop();
-	int rate = 55;
+	int rate = KBD_PERIOD_NORMAL;
 	switch (type) {
 	case 0:
-		rate = 30;
+		rate = KBD_PERIOD_FAST;
 		break;
 	case 2:
-		rate = 90;
+		rate = KBD_PERIOD_SLOW;
 		break;
 	}
-	int delay = 500;
+	int delay = KBD_DELAY_NORMAL;
 	if (mode != 0) {
 		if (mode == 2)
-			delay = 800;
+			delay = KBD_DELAY_LONG;
 	} else {
-		delay = 300;
+		delay = KBD_DELAY_SHORT;
 	}
 	TextIM_SetKbdrate(rate, delay);
 	Restart();
@@ -1046,51 +1059,50 @@ void TextIM::UpdateAtokMode()
 void TextIM::UpdateAtokKeyBind()
 {}
 
-/* Recomputes the button help bit mask ('CPOS' and 'LEN ' through
-   GetOption). */
-static void DrawHelperA()
+/* Sets the pad buttons whose help is shown: circle and cross, square when there is a character at the cursor
+ * or a preedit, and triangle with a preedit or a conversion, except in fixed input modes. */
+static void UpdatePadHelp()
 {
 	if (!TextIM_SkbCheckShownSKB()) {
-		SystemParam::padhelp_onoff = 3;
+		SystemParam::padhelp_onoff = PADHELP_CIRCLE | PADHELP_CROSS;
 	} else if (TextIM_SkbCheckShownSKBHELP()) {
-		SystemParam::padhelp_onoff = 2;
+		SystemParam::padhelp_onoff = PADHELP_CROSS;
 	} else {
 		int pre = TextIM_SkbCheckHavePreedit() != 0;
 		int conv = TextIM_SkbCheckRunningConvert() != 0;
-		int bits = 8;
+		int bits = PADHELP_SQUARE;
 
 		if (g_clientObj) {
 			int cpos = 0;
 			int len = 0;
 
-			g_clientObj->GetOption(0x534F5043, cpos, 1);
-			g_clientObj->GetOption(0x204E454C, len, 1);
+			g_clientObj->GetOption(OPT_CPOS, cpos, 1);
+			g_clientObj->GetOption(OPT_LEN, len, 1);
 			if (!pre) {
 				int r = TextIM_SkbCheckPressR1();
 
 				if (r == 1)
-					bits = (cpos < len) << 3;
+					bits = (cpos < len) ? PADHELP_SQUARE : 0;
 				else
-					bits = (cpos < 1) ? 0 : 8;
+					bits = (cpos < 1) ? 0 : PADHELP_SQUARE;
 			} else {
 				bits = 0;
 				if (!TextIM_SkbCheckPressR1() && !TextIM_SkbCheckRunningConvert())
-					bits = 8;
+					bits = PADHELP_SQUARE;
 			}
 		}
-		int e = 4;
+		int e = PADHELP_TRIANGLE;
 		unsigned char mode = TextIM_GetInputMode();
 
-		if (!(conv || pre) || (mode >= 5 && mode <= 9))
+		if (!(conv || pre) || (mode >= FEPBAR_MODE_FIXED && mode <= FEPBAR_MODE_FIXED + FEPBAR_MODE_HALF_ALNUM))
 			e = 0;
-		int v = bits | 3;
+		int v = bits | PADHELP_CIRCLE | PADHELP_CROSS;
 
 		SystemParam::padhelp_onoff = e | v;
 	}
 }
 
-/* Sets the four pad help strings of SystemParam (indices 2, 1, 3, 0) from
-   GetText. */
+/* Sets the labels of the pad help buttons. */
 static void SetPadHelpStrings()
 {
 	SystemParam::padhelp_str_rr = GetText(2);

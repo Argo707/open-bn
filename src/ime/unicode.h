@@ -5,6 +5,9 @@
 #ifndef UNICODE_H
 #define UNICODE_H
 
+/* Whether a two-byte EUC-JP code, lead byte high, is a half-width katakana: SS2 and 0xA0..0xDF. */
+#define EUC_IS_HALF_KANA(code) ((unsigned short)((code) - 0x8ea0) < 0x40)
+
 int unicode_strlen(unsigned short *s);
 int unicode_init(void);
 void unicode_shutdown(void);

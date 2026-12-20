@@ -10,8 +10,8 @@
 
 /* --- skbcore.c ------------------------------------------------------------------------- */
 
-/* Mouse cursor state on the keyboard: key pushed and its position, window drag status
- * (1..9 window, >= 10 scroll bar), repeat counter. */
+/* Mouse cursor state on the keyboard: key pushed and its position, drag status (TEXTIM_DRAG_*, or
+ * SKB_DRAG_SCROLLBAR), repeat counter. */
 extern int current_mousecursor_key_push;
 extern int current_mousecursor_key_push_x;
 extern int current_mousecursor_key_push_y;
@@ -51,7 +51,7 @@ extern int atok_halfchar_flag;
 
 /* --- bar.c ----------------------------------------------------------------------------- */
 
-/* The mode bar message (type 5): bar_init clears it, fepbar/skbbar update the shown flag, the
+/* The mode bar message (TEXTIM_RET_MODEBAR): bar_init clears it, fepbar/skbbar update the shown flag, the
  * position and the margins, and send it back when they change. */
 extern TextIM_ReturnMessage_t msg_modebar;
 

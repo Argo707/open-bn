@@ -8,13 +8,11 @@
 #include "tfont.h"
 #include "unicode.h"
 
-/* Table passed to TextIM_arg.newString2 by tfont_newstr_ucs2_2; only the
- * address is used. */
+/* Empty string table for TextIM_arg.newString2 (tfont_newstr_ucs2_2). */
 static const char *g_tfontExtra[32] = { 0 };
 
 /* ASCII 0x20..0x7E -> full-width character (UTF-8), with the JIS forms of
- * ", ', ` (U+2033, U+2019, U+2018); 0x7F (DEL) has no form and stays 0.
- * Unused: left over from a removed hankaku -> zenkaku conversion. */
+ * ", ', ` (U+2033, U+2019, U+2018); 0x7F (DEL) has no form and stays 0. */
 /* clang-format off */
 static const char *g_tfontZenkaku[0x80 - 0x20] = {  /* unused, but part of the layout */
     "　", "！", "″", "＃", "＄", "％", "＆", "’",    /* 0x20 */
@@ -32,17 +30,18 @@ static const char *g_tfontZenkaku[0x80 - 0x20] = {  /* unused, but part of the l
 };
 /* clang-format on */
 
-/* Unused 256-character UCS2 buffer, like the local one of tfont_newstr_ucs2*. */
 static unsigned short g_tfontUcs2Buf[256] = { 0 };  /* unused, but part of the layout */
 
-/* UCS2 substitutions used by tfont_newstr_ucs2*: characters missing from the
+/* UCS-2 substitutions of tfont_newstr_ucs2*: characters missing from the
  * glyph set are replaced with their full-width forms (MINUS SIGN, WAVE DASH,
  * CENT SIGN, POUND SIGN). */
+#define TFONT_SUB_COUNT 4
+
 typedef struct {
 	unsigned short from;
 	unsigned short to;
 } TFontSubEntry;
-static TFontSubEntry g_tfontSubTable[4] = {
+static TFontSubEntry g_tfontSubTable[TFONT_SUB_COUNT] = {
 	{ 0x2212, 0xff0d },
 	{ 0x301c, 0xff5e },
 	{ 0x00a2, 0xffe0 },
@@ -77,7 +76,7 @@ void tfont_newstr_ucs2(const unsigned short *s, int nbytes, struct PLTM_String *
 
 	for (i = 0; i < nbytes; i++) {
 		buf[i] = s[i];
-		for (j = 0; j < 4; j++) {
+		for (j = 0; j < TFONT_SUB_COUNT; j++) {
 			if (s[i] == g_tfontSubTable[j].from) {
 				buf[i] = g_tfontSubTable[j].to;
 				break;
@@ -100,7 +99,7 @@ void tfont_newstr_ucs2_2(const unsigned short *s, int nbytes, struct PLTM_String
 
 	for (i = 0; i < nbytes; i++) {
 		buf[i] = s[i];
-		for (j = 0; j < 4; j++) {
+		for (j = 0; j < TFONT_SUB_COUNT; j++) {
 			if (s[i] == g_tfontSubTable[j].from) {
 				buf[i] = g_tfontSubTable[j].to;
 				break;

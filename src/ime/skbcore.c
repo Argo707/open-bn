@@ -14,15 +14,15 @@
 #include "skbmain.h"
 #include "textim_arg.h"
 
+#define IDEOGRAPHIC_SPACE 0x3000
+#define CURSOR_CORNER_SIZE 13  /* pixels */
+#define NAV_MAX_LINKS 30       /* nav links followed past hidden keys */
 
-/* Mouse cursor state on the keyboard (key pushed and its position, window
- * drag, repeat counter), the "fuwafuwa" cursor alpha and the three
- * skbcore_setinhibitchars lists; shared with skbcode.c, fepmain.c and
- * conkbd.c. */
+/* Mouse state of the keyboards: the key pushed and its chart cell, the window drag, the repeat counter. */
 int current_mousecursor_key_push = -1;
 int current_mousecursor_key_push_x = -1;
 int current_mousecursor_key_push_y = -1;
-int skb_dragwindow_status = 0;
+int skb_dragwindow_status = TEXTIM_DRAG_NONE;
 int mouse_repeat_ct = 0;
 
 int fuwafuwa_alpha = 0;
@@ -36,25 +36,22 @@ const TexUv skbcore_g_uvCursors[4] = {
 	{ 0x0de0, 0x0aa0, 0x00d8, 0x00d8 },
 };
 
+/* The space a space key sends, by input mode. */
+static int g_kanaSpace[] = { IDEOGRAPHIC_SPACE, 0 };
+static int g_plainSpace[] = { ' ', 0 };
 
-static int g_keyCombo_kanaSpace[] = { 0x3000, 0 };
-static int g_keyCombo_plainSpace[] = { 0x20, 0 };
-
-/* Resource header: {count, rel} pairs, rel being an offset from the resource
- * base k->resource. */
+/* Header of a keyboard resource: five tables (rects, uvs, rows, decos, box size), each as its size
+ * in bytes and its offset from the start of the resource. */
 typedef struct {
-	unsigned int count;
+	unsigned int size;
 	int rel;
 } SkbResHeaderEntry;
 
-
 static void skbcore_press_key(SkbKey *k);
 static void skbcore_draw_cursor(SkbKey *k);
-
-
 static void skbcore_release_key(SkbKey *k);
 static void skbcore_send_arrow(SkbKey *k, int dx, int dy);
-
+static void skbcore_reset_mode(SkbKey *k);
 
 /* Window drag: window and mouse position at the start of the drag. */
 int skb_dragwindow_orgpos_x;
@@ -62,23 +59,20 @@ int skb_dragwindow_orgpos_y;
 int skb_dragwindow_mousepos_x;
 int skb_dragwindow_mousepos_y;
 
-
-static int g_skbSeqA[2] = { 0x20, 0 };
-static int g_skbSeqB[2] = { 0x3000, 0 };
-
-static void skbcore_reset_mode(SkbKey *);
+/* The sequences of the two space keys, drawn pressed while triangle is down. */
+static int g_spaceKey[2] = { ' ', 0 };
+static int g_ideoSpaceKey[2] = { IDEOGRAPHIC_SPACE, 0 };
 
 static __inline__ void skb_row_set_flag(SkbKey *k, int code, int mask)
 {
 	unsigned int i;
 	SkbRow *row;
-	int category = k->mode & 0x7f;
+	int category = k->mode & SKB_MODE_CELLS;
 
 	for (i = 0; i < (unsigned int)k->rowCount; i++) {
 		row = &k->rows[i];
 		if (row->cells[category].code == code) {
-			int cur = row->flags;
-			row->flags = mask | cur;
+			row->flags |= mask;
 			return;
 		}
 	}
@@ -88,21 +82,18 @@ static __inline__ void skb_row_clr_flag(SkbKey *k, int code, int mask)
 {
 	unsigned int i;
 	SkbRow *row;
-	int category = k->mode & 0x7f;
+	int category = k->mode & SKB_MODE_CELLS;
 
 	for (i = 0; i < (unsigned int)k->rowCount; i++) {
 		row = &k->rows[i];
 		if (row->cells[category].code == code) {
-			int cur = row->flags;
-			row->flags = cur & ~mask;
+			row->flags &= ~mask;
 			return;
 		}
 	}
 }
 
-/* The four cursor corners around rectangle `src`, widened by `d`, each
- * `size` pixels wide; shared by skbcore_make_cursor_pos and the cursor drawing
- * of skbcore_draw_cursor. */
+/* The four cursor corners around rectangle `src`, `size` pixels wide and standing off it by `d`. */
 static __inline__ void skbcore_cursor_corners(TexSprite *src, TexSprite *out, int size, unsigned int d)
 {
 	int i;
@@ -128,7 +119,7 @@ static __inline__ void skbcore_cursor_corners(TexSprite *src, TexSprite *out, in
 	out[3].y = src->y + (src->h + 1) + (d - size);
 }
 
-/* 1 if no FEP conversion is in progress (the pass-2 keys are enabled). */
+/* 1 if no conversion is in progress. */
 static __inline__ int skbcore_conv_idle(void)
 {
 	int en = 0;
@@ -136,6 +127,17 @@ static __inline__ int skbcore_conv_idle(void)
 	if (fepmain_runningconvert() == 0)
 		en = 1;
 	return en;
+}
+
+/* Sound of a space key: it types a space, or converts or moves through the candidates. */
+static __inline__ void skbcore_space_sound(void)
+{
+	if (fepmain_havepreedit() == 0)
+		textimsub_sound(TEXTIM_SE_KEY);
+	else if (fepmain_runningconvert())
+		textimsub_sound(TEXTIM_SE_MOVE);
+	else
+		textimsub_sound(TEXTIM_SE_CONVERT);
 }
 
 void skbcore_setinhibitchars(SkbCodeList *inhibit, SkbCodeList *enable, SkbCodeList *ctrl)
@@ -147,7 +149,7 @@ void skbcore_setinhibitchars(SkbCodeList *inhibit, SkbCodeList *enable, SkbCodeL
 
 int skbcore_checkpressr1(SkbKey *k)
 {
-	return k->mode & 1;
+	return k->mode & SKB_MODE_SHIFT;
 }
 
 void skbcore_select(SkbKey *k)
@@ -211,53 +213,48 @@ void skbcore_exec(SkbKey *k)
 	skbcore_draw_cursor(k);
 }
 
-int skbcore_runningconvert_enablekey(SkbKey *k, int i)
+int skbcore_runningconvert_enablekey(SkbKey *k, int key)
 {
-	return (unsigned)fepmain_runningconvert() < 1;
+	return fepmain_runningconvert() == 0;
 }
 
-int skbcore_off_state_ctrl_code(SkbKey *k, int code, int mask)
+int skbcore_off_state_ctrl_code(SkbKey *k, int code, unsigned char mask)
 {
 	unsigned int i;
 	int category;
 
-	mask &= 0xff;
-	category = k->mode & 0x7f;
+	category = k->mode & SKB_MODE_CELLS;
 	for (i = 0; i < (unsigned int)k->rowCount; i++) {
 		if (k->rows[i].cells[category].code == code) {
-			int cur = k->rows[i].flags;
-			k->rows[i].flags = cur & ~mask;
+			k->rows[i].flags &= ~mask;
 			return 1;
 		}
 	}
 	return 0;
 }
 
-int skbcore_on_state_ctrl_code(SkbKey *k, int code, int mask)
+int skbcore_on_state_ctrl_code(SkbKey *k, int code, unsigned char mask)
 {
 	unsigned int i;
 	int category;
 
-	mask &= 0xff;
-	category = k->mode & 0x7f;
+	category = k->mode & SKB_MODE_CELLS;
 	for (i = 0; i < (unsigned int)k->rowCount; i++) {
 		if (k->rows[i].cells[category].code == code) {
-			int cur = k->rows[i].flags;
-			k->rows[i].flags = mask | cur;
+			k->rows[i].flags |= mask;
 			return 1;
 		}
 	}
 	return 0;
 }
 
-__inline__ int skbcore_on_state_key(SkbKey *k, int *codes, int mask)
+__inline__ int skbcore_on_state_key(SkbKey *k, int *codes, unsigned char mask)
 {
 	unsigned int i;
 	int category;
 	int *cellCodes, *p;
 
-	mask &= 0xff;
-	category = k->mode & 0x7f;
+	category = k->mode & SKB_MODE_CELLS;
 	for (i = 0; i < (unsigned int)k->rowCount; i++) {
 		if (k->rows[i].flags & (SKB_ROW_INHIBITED | SKB_ROW_HIDDEN | SKB_ROW_CHART))
 			continue;
@@ -265,8 +262,7 @@ __inline__ int skbcore_on_state_key(SkbKey *k, int *codes, int mask)
 		p = codes;
 		while (*p == *cellCodes) {
 			if (*p == 0) {
-				int newflags = mask | k->rows[i].flags;
-				k->rows[i].flags = newflags;
+				k->rows[i].flags |= mask;
 				return 1;
 			}
 			p++;
@@ -276,14 +272,13 @@ __inline__ int skbcore_on_state_key(SkbKey *k, int *codes, int mask)
 	return 0;
 }
 
-__inline__ int skbcore_off_state_key(SkbKey *k, int *codes, int mask)
+__inline__ int skbcore_off_state_key(SkbKey *k, int *codes, unsigned char mask)
 {
 	unsigned int i;
 	int category;
 	int *cellCodes, *p;
 
-	mask &= 0xff;
-	category = k->mode & 0x7f;
+	category = k->mode & SKB_MODE_CELLS;
 	for (i = 0; i < (unsigned int)k->rowCount; i++) {
 		if (k->rows[i].flags & (SKB_ROW_INHIBITED | SKB_ROW_HIDDEN | SKB_ROW_CHART))
 			continue;
@@ -351,16 +346,16 @@ void skbcore_push_downarrow(SkbKey *k)
 __inline__ void skbcore_push_space(SkbKey *k)
 {
 	unsigned char mode = k->mode;
-	int flags = mode & 0x7f;
+	int category = mode & SKB_MODE_CELLS;
 	if (fepmain_havepreedit())
 		goto preedit;
-	if (flags & 4)
-		fepmain_sendkey_string(g_keyCombo_kanaSpace);
+	if (category & SKB_MODE_KANA)
+		fepmain_sendkey_string(g_kanaSpace);
 	else
-		fepmain_sendkey_string(g_keyCombo_plainSpace);
+		fepmain_sendkey_string(g_plainSpace);
 	return;
 preedit:
-	fepmain_sendkey(32);
+	fepmain_sendkey(' ');
 }
 
 void skbcore_push_esc(SkbKey *k)
@@ -392,14 +387,14 @@ void skbcore_cursor_fuwafuwa(SkbKey *k)
 	k->fuwafuwa = 0;
 }
 
-void skbcore_make_cursor_pos(TexSprite *src, TexSprite *out, unsigned int d)
+void skbcore_make_cursor_pos(TexSprite *src, TexSprite *out, unsigned int widen)
 {
-	skbcore_cursor_corners(src, out, 13, d);
+	skbcore_cursor_corners(src, out, CURSOR_CORNER_SIZE, widen);
 }
 
-void skbcore_changealpha(SkbKey *k, int i, int value)
+void skbcore_changealpha(SkbKey *k, int layer, int value)
 {
-	k->alpha[i] = value;
+	k->alpha[layer] = value;
 }
 
 void skbcore_move(SkbKey *k, int x, int y, int clamp)
@@ -421,16 +416,13 @@ void skbcore_move(SkbKey *k, int x, int y, int clamp)
 	k->y = y;
 }
 
-/* Finds the keyboard row nearest to a point, with textimsub_poscheck_opt
- * computing the distance; rows with flags & 0x30 (disabled/hidden) are
- * skipped. Falls back to the first eligible row if none beats the initial
- * threshold (2000000). */
+/* Moves the focus to the visible key nearest to (px, py). */
 void skbcore_searchfocus(SkbKey *k, int px, int py)
 {
 	int i;
 	int bestIndex = -1;
 	int firstEligible = -1;
-	int bestDist = 2000000;
+	int bestDist = SKB_DIST_FAR;
 
 	for (i = 0; (unsigned)i < (unsigned)k->rowCount; i++) {
 		SkbRow *row = &k->rows[i];
@@ -456,22 +448,18 @@ void skbcore_searchfocus(SkbKey *k, int px, int py)
 
 unsigned char skbcore_getinputmode(SkbKey *k)
 {
-	return k->res | ((k->mode & 4) ? 0x80 : 0);
+	return k->inputMode | ((k->mode & SKB_MODE_KANA) ? SKB_INPUTMODE_KANA : 0);
 }
 
-/* Applies the three inhibited-character lists (skbcore_setinhibitchars) to
- * the keyboard table: for each row, a key with its own code is compared with
- * the first code of each `ctrl` entry; a "sequence" key (code 0) compares its
- * 40 bytes of cells[cat].codes with each list entry. `inhibit` is a
- * blacklist (sets bit 2 of row->flags when an entry is equal), `permit` a whitelist (sets
- * bit 2 when no entry is equal). */
+/* Greys out the keys the skbcore_setinhibitchars lists forbid: character keys whose sequence is in
+ * `inhibit` or, without it, missing from `permit`, and with either list the function keys in `ctrl`. */
 static void skbcore_apply_inhibit(SkbKey *k, SkbCodeList *inhibit, SkbCodeList *permit, SkbCodeList *ctrl)
 {
 	unsigned int i, j;
 	int category;
 
 	if (inhibit != 0) {
-		category = k->mode & 0x7f;
+		category = k->mode & SKB_MODE_CELLS;
 		for (i = 0; i < (unsigned int)k->rowCount; i++) {
 			if (k->rows[i].cells[category].code != SKB_CODE_CHARS) {
 				if (ctrl != 0) {
@@ -482,13 +470,15 @@ static void skbcore_apply_inhibit(SkbKey *k, SkbCodeList *inhibit, SkbCodeList *
 				}
 			} else {
 				for (j = 0; j < inhibit->count; j++) {
-					if (memcmp(k->rows[i].cells[category].codes, inhibit->seq[j], 40) == 0)
+					if (memcmp(k->rows[i].cells[category].codes, inhibit->seq[j],
+					        sizeof(inhibit->seq[j]))
+					    == 0)
 						k->rows[i].flags |= SKB_ROW_INHIBITED;
 				}
 			}
 		}
 	} else if (permit != 0) {
-		category = k->mode & 0x7f;
+		category = k->mode & SKB_MODE_CELLS;
 		for (i = 0; i < (unsigned int)k->rowCount; i++) {
 			if (k->rows[i].cells[category].code != SKB_CODE_CHARS) {
 				if (ctrl != 0) {
@@ -500,7 +490,9 @@ static void skbcore_apply_inhibit(SkbKey *k, SkbCodeList *inhibit, SkbCodeList *
 			} else {
 				int found = 0;
 				for (j = 0; j < permit->count; j++) {
-					if (memcmp(k->rows[i].cells[category].codes, permit->seq[j], 40) == 0)
+					if (memcmp(k->rows[i].cells[category].codes, permit->seq[j],
+					        sizeof(permit->seq[j]))
+					    == 0)
 						found = 1;
 				}
 				if (!found)
@@ -510,21 +502,20 @@ static void skbcore_apply_inhibit(SkbKey *k, SkbCodeList *inhibit, SkbCodeList *
 	}
 }
 
-/* Updates the keys that depend on the keyboard: on the hiragana keyboard inhibits the code-1
- * key, on the others shows the kana key pressed or not from the second value of
- * fepmain_getsoftkbdfixinput(). */
+/* Greys out the SKB_CODE_ALT key of the hiragana keyboard; on the katakana and alphabetic
+ * keyboards shows the kana key as the fixed input of the FEP sets it. */
 static void skbcore_update_convert_key(SkbKey *k)
 {
-	int fix1, fix2;
+	int fixA, fixB;
 
-	fepmain_getsoftkbdfixinput(&fix1, &fix2);
+	fepmain_getsoftkbdfixinput(&fixA, &fixB);
 
 	switch (k->layout) {
 	case SKB_LAYOUT_HIRAGANA:
-		skb_row_set_flag(k, 1, SKB_ROW_INHIBITED);
+		skb_row_set_flag(k, SKB_CODE_ALT, SKB_ROW_INHIBITED);
 		break;
 	case SKB_LAYOUT_KATAKANA:
-		if (fix2 == 1)
+		if (fixB == 1)
 			skb_row_clr_flag(k, SKB_CODE_KANA, SKB_ROW_PRESSED);
 		else
 			skb_row_set_flag(k, SKB_CODE_KANA, SKB_ROW_PRESSED);
@@ -532,7 +523,7 @@ static void skbcore_update_convert_key(SkbKey *k)
 	case SKB_LAYOUT_ABC:
 	case SKB_LAYOUT_NUMBERS:
 	case SKB_LAYOUT_QWERTY:
-		if (fix2 == 2)
+		if (fixB == 2)
 			skb_row_set_flag(k, SKB_CODE_KANA, SKB_ROW_PRESSED);
 		else
 			skb_row_clr_flag(k, SKB_CODE_KANA, SKB_ROW_PRESSED);
@@ -544,12 +535,12 @@ static void skbcore_update_convert_key(SkbKey *k)
 	fepmain_setskbmode(k->mode, k->layout);
 }
 
-/* Enables again (clears SKB_ROW_INHIBITED) the kana key, the ABC/QWERTY key and the visible
- * character keys, depending on the keyboard k->layout. */
+/* Enables again the visible character keys, the kana key (but on the hiragana and code keyboards)
+ * and the ABC/QWERTY key (on those two keyboards). */
 static void skbcore_update_ctrl_enable(SkbKey *k)
 {
 	unsigned int i;
-	int category = k->mode & 0x7f;
+	int category = k->mode & SKB_MODE_CELLS;
 
 	for (i = 0; i < k->rowCount; i++) {
 		if (k->rows[i].cells[category].code == SKB_CODE_KANA) {
@@ -567,42 +558,39 @@ static void skbcore_update_ctrl_enable(SkbKey *k)
 	}
 }
 
-/* Resets the keyboard to the initial state of the current mode: clears the
- * mouse cursor state, clears bit 1 of every row flag, then derives
- * k->mode from k->layout and the second value of
- * fepmain_getsoftkbdfixinput(). */
+/* Releases every key and the mouse, and sets the cell set the keyboard starts with. */
 static void skbcore_reset_mode(SkbKey *k)
 {
 	unsigned int i;
-	int fix1, fix2;
+	int fixA, fixB;
 
 	current_mousecursor_key_push = -1;
 	current_mousecursor_key_push_x = -1;
 	current_mousecursor_key_push_y = -1;
-	skb_dragwindow_status = 0;
+	skb_dragwindow_status = TEXTIM_DRAG_NONE;
 	mouse_repeat_ct = 0;
 
-	k->repeatCt = 0;
+	k->held = 0;
 	for (i = 0; i < (unsigned int)k->rowCount; i++)
 		k->rows[i].flags &= ~SKB_ROW_PRESSED;
 
-	fepmain_getsoftkbdfixinput(&fix1, &fix2);
+	fepmain_getsoftkbdfixinput(&fixA, &fixB);
 
 	switch (k->layout) {
 	case SKB_LAYOUT_HIRAGANA:
-		k->mode = 6;
+		k->mode = SKB_MODE_KANA | SKB_MODE_ALT;
 		break;
 	case SKB_LAYOUT_KATAKANA:
-		if (fix2 == 1)
+		if (fixB == 1)
 			k->mode = 0;
 		else
-			k->mode = 4;
+			k->mode = SKB_MODE_KANA;
 		break;
 	case SKB_LAYOUT_ABC:
 	case SKB_LAYOUT_NUMBERS:
 	case SKB_LAYOUT_QWERTY:
-		if (fix2 == 2)
-			k->mode = 4;
+		if (fixB == 2)
+			k->mode = SKB_MODE_KANA;
 		else
 			k->mode = 0;
 		break;
@@ -617,36 +605,36 @@ static void skbcore_reset_mode(SkbKey *k)
 	skbcore_apply_inhibit(k, inhibitChar, enableChar, inhibitCtrl);
 }
 
-/* For each row, dispatches on cells[category].code: codes 2/3 update
- * mode bits 0/7, codes 1/11 do nothing, others clear bit 1 of row->flags. */
-void skbcore_init_special_key(SkbKey *k, int flag)
+/* Releases every key but the SKB_CODE_ALT and kana toggles; with keepLock a latched shift stays. */
+void skbcore_init_special_key(SkbKey *k, unsigned char keepLock)
 {
 	unsigned int i;
 	int category;
 
-	flag &= 0xff;
-	category = k->mode & 0x7f;
+	category = k->mode & SKB_MODE_CELLS;
 	for (i = 0; i < (unsigned int)k->rowCount; i++) {
 		if (k->rows[i].cells[category].code == SKB_CODE_SHIFT
 		    || k->rows[i].cells[category].code == SKB_CODE_SHIFT_2) {
-			if (flag != 0) {
+			if (keepLock != 0) {
 				if (!(k->mode & SKB_MODE_SHIFT_LOCK)) {
-					k->mode &= 0xfe;
+					k->mode &= ~SKB_MODE_SHIFT;
 					k->rows[i].flags &= ~SKB_ROW_PRESSED;
 				}
 			} else {
-				k->mode &= 0x7e;
+				k->mode &= ~(SKB_MODE_SHIFT | SKB_MODE_SHIFT_LOCK);
 				k->rows[i].flags &= ~SKB_ROW_PRESSED;
 			}
-		} else if (k->rows[i].cells[category].code != 1 && k->rows[i].cells[category].code != SKB_CODE_KANA) {
+		} else if (k->rows[i].cells[category].code != SKB_CODE_ALT
+		    && k->rows[i].cells[category].code != SKB_CODE_KANA) {
 			k->rows[i].flags &= ~SKB_ROW_PRESSED;
 		}
 	}
 }
 
-int skbcore_loadresource(SkbKey *k, const char *path, int extra)
+/* Loads keyboard file `path` and resets the keyboard; returns 0 if the file cannot be read. */
+int skbcore_loadresource(SkbKey *k, const char *path, int layout)
 {
-	int handle, cnt, i;
+	int fd, size, i;
 	SkbResHeaderEntry *hdr;
 	void *buf;
 	TexUv *uv;
@@ -655,49 +643,50 @@ int skbcore_loadresource(SkbKey *k, const char *path, int extra)
 
 	skbcore_deleteresource_noreuse(k);
 
-	if (k->resource == 0) {
-		handle = open(path, O_RDONLY);
-		if (handle < 0)
+	if (k->resource == 0) {  /* redundant as written */
+		fd = open(path, O_RDONLY);
+		if (fd < 0)
 			return 0;
-		cnt = lseek(handle, 0, SEEK_END);
-		lseek(handle, 0, SEEK_SET);
-		if (cnt <= 0)
+		size = lseek(fd, 0, SEEK_END);
+		lseek(fd, 0, SEEK_SET);
+		if (size <= 0)
 			return 0;
 
-		buf = TextIM_arg.memalign(16, cnt);
+		buf = TextIM_arg.memalign(16, size);
 		k->resource = (int)buf;
 		if (buf == 0)
 			return 0;
 
-		read(handle, buf, cnt);
-		close(handle);
+		read(fd, buf, size);
+		close(fd);
 	}
 
 	hdr = (SkbResHeaderEntry *)k->resource;
-	if (hdr->count != 0) {
+	if (hdr->size != 0) {
 		k->rects = (TexSprite *)(k->resource + hdr->rel);
-		k->rectCount = hdr->count >> 4;
+		k->rectCount = hdr->size / sizeof(TexSprite);
 	}
 	hdr++;
-	if (hdr->count != 0) {
+	if (hdr->size != 0) {
 		k->uvs = (TexUv *)(k->resource + hdr->rel);
-		k->uvCount = hdr->count >> 3;
+		k->uvCount = hdr->size / sizeof(TexUv);
 	}
 	hdr++;
-	if (hdr->count != 0) {
+	if (hdr->size != 0) {
 		k->rows = (SkbRow *)(k->resource + hdr->rel);
-		k->rowCount = hdr->count / 408;
+		k->rowCount = hdr->size / sizeof(SkbRow);
 	}
 	hdr++;
-	if (hdr->count != 0) {
+	if (hdr->size != 0) {
 		k->decos = (SkbDeco *)(k->resource + hdr->rel);
-		k->decoCount = hdr->count >> 3;
+		k->decoCount = hdr->size / sizeof(SkbDeco);
 	}
 	hdr++;
-	if (hdr->count != 0) {
+	if (hdr->size != 0) {
 		k->boxSize = k->resource + hdr->rel;
 	}
 
+	/* Pixels to texels in 12.4 fixed point, on texel centers. */
 	uv = k->uvs;
 	for (i = 0; (unsigned)i < (unsigned)k->uvCount; i++) {
 		uv[i].u = uv[i].u * 16 + 8;
@@ -713,7 +702,7 @@ int skbcore_loadresource(SkbKey *k, const char *path, int extra)
 	textimsub_calc_opt(&src, &outX, &outY, &outX2, &outY2);
 
 	k->mode = 0;
-	k->layout = extra;
+	k->layout = layout;
 	k->width = outX2;
 	k->height = outY2;
 
@@ -723,21 +712,14 @@ int skbcore_loadresource(SkbKey *k, const char *path, int extra)
 }
 
 /*
- * Draws the keyboard in three passes, each starting with
- * textimsub_tex_use(pass) and drawing with textimsub_tex_opt:
- *   pass 0 (only if `full`): the static decorations (decos), tinted with
- *          alpha[0];
- *   pass 1: the background of each row, the row colour brightened by 60%
- *          (channel * 160 / 100) when the row is selected or has bit 2,
- *          fixed mid grey when it has bit 4;
- *   pass 2: the glyph of each row, with special cases by cell code.
- * The alpha of each pass (alpha[1..3]) drops to 64 (disabled) while
- * fepmain_runningconvert() is true.
+ * Draws the keyboard in three texture passes: the decorations (only if `full`), the key backgrounds
+ * (grey when inhibited, 60% brighter when pressed) and the glyphs (highlighted under the cursor or
+ * the mouse). Keys and glyphs are dimmed while a conversion runs.
  */
 void skbcore_draw_key(SkbKey *k, int full)
 {
 	unsigned int i;
-	unsigned char cat = k->mode & 0x7f;
+	unsigned char category = k->mode & SKB_MODE_CELLS;
 	unsigned int color;
 	unsigned int alpha;
 	SkbCell *cell;
@@ -745,7 +727,7 @@ void skbcore_draw_key(SkbKey *k, int full)
 	int en;
 
 	if (full) {
-		textimsub_tex_use(0);
+		textimsub_tex_use(TEXTIM_TEX_SKB_BG);
 		for (i = 0; i < (unsigned int)k->decoCount; i++) {
 			SkbDeco *d = k->decos + i;
 			color = ((unsigned int)k->alpha[0] << 24) | (d->color & 0x00ffffff);
@@ -753,27 +735,27 @@ void skbcore_draw_key(SkbKey *k, int full)
 		}
 	}
 
-	textimsub_tex_use(1);
+	textimsub_tex_use(TEXTIM_TEX_SKB_BUTTON);
 	for (i = 0; i < (unsigned int)k->rowCount; i++) {
 		unsigned int tex;
 
 		row = &k->rows[i];
-		cell = &row->cells[cat];
+		cell = &row->cells[category];
 		if (row->flags & (SKB_ROW_HIDDEN | SKB_ROW_CHART))
 			continue;
 		alpha = k->alpha[1];
 		if (fepmain_runningconvert())
-			alpha = 64;
+			alpha = SKB_ALPHA_DIMMED;
 
-		if (cell->code == SKB_CODE_KANA && (cat & SKB_MODE_KANA))
-			tex = cell->tex1;
+		if (cell->code == SKB_CODE_KANA && (category & SKB_MODE_KANA))  /* redundant as written */
+			tex = cell->glyphAlt;
 		else
-			tex = cell->tex0;
+			tex = cell->glyph;
 
 		if ((row->flags & SKB_ROW_INHIBITED) && cell->code != SKB_CODE_KANA) {
 			tex = row->texNormal;
 			color = (alpha << 24) | 0x00808080;
-		} else if ((k->repeatCt != 0 && k->cur == (int)i) || (row->flags & SKB_ROW_PRESSED)) {
+		} else if ((k->held != 0 && k->cur == (int)i) || (row->flags & SKB_ROW_PRESSED)) {
 			unsigned int c = row->color;
 			tex = row->texHigh;
 			color = (alpha << 24)
@@ -789,23 +771,23 @@ void skbcore_draw_key(SkbKey *k, int full)
 		textimsub_tex_opt(color, k->x, k->y, &k->rects[row->rectIndex], &k->uvs[tex]);
 	}
 
-	textimsub_tex_use(2);
+	textimsub_tex_use(TEXTIM_TEX_SKB_KEY);
 	for (i = 0; i < (unsigned int)k->rowCount; i++) {
 		unsigned int tex;
 
 		row = &k->rows[i];
-		cell = &row->cells[cat];
+		cell = &row->cells[category];
 		if (row->flags & (SKB_ROW_HIDDEN | SKB_ROW_CHART))
 			continue;
 		color = 0x80a0a0a0;
 		alpha = k->alpha[2];
 		if (!skbcore_conv_idle() || (row->flags & SKB_ROW_INHIBITED))
-			alpha = 64;
+			alpha = SKB_ALPHA_DIMMED;
 		color = (alpha << 24) | (color & 0x00ffffff);
 
-		tex = cell->tex0;
-		if (cell->code == SKB_CODE_KANA && (cat & SKB_MODE_KANA))
-			tex = cell->tex1;
+		tex = cell->glyph;
+		if (cell->code == SKB_CODE_KANA && (category & SKB_MODE_KANA))
+			tex = cell->glyphAlt;
 		if (cell->code == SKB_CODE_DONE) {
 			en = skbcore_conv_idle();
 			color = 0x80ffff50;
@@ -813,25 +795,24 @@ void skbcore_draw_key(SkbKey *k, int full)
 				color = 0x40ffff50;
 		}
 		if (!(row->flags & SKB_ROW_INHIBITED)) {
-			if (cell->code == SKB_CODE_BACKSPACE && (cat & SKB_MODE_SHIFT))
-				tex = cell->tex1;
+			if (cell->code == SKB_CODE_BACKSPACE && (category & SKB_MODE_SHIFT))
+				tex = cell->glyphAlt;
 			if (k->hover != (int)i) {
 				if (k->cur != (int)i)
 					goto draw3;
 				if (!skbcore_conv_idle())
 					goto draw3;
 			}
-			if (!(row->flags & SKB_ROW_INHIBITED) && alpha != 64 && cell->code != SKB_CODE_DONE)
+			if (!(row->flags & SKB_ROW_INHIBITED) && alpha != SKB_ALPHA_DIMMED
+			    && cell->code != SKB_CODE_DONE)
 				color = ((unsigned int)k->alpha[3] << 24) | 0x00ff9090;
 		}
 draw3:
-		textimsub_tex_opt(color, k->x, k->y, &k->rects[row->rect3], &k->uvs[tex]);
+		textimsub_tex_opt(color, k->x, k->y, &k->rects[row->glyphRect], &k->uvs[tex]);
 	}
 }
 
-/* Draws the four cursor corners around the selected cell, widened by
- * k->fuwafuwa (the "fuwafuwa" animation); draws nothing while a conversion is
- * in progress. */
+/* Draws the four cursor corners around the focused key, but not during a conversion. */
 static void skbcore_draw_cursor(SkbKey *k)
 {
 	unsigned int color;
@@ -841,9 +822,9 @@ static void skbcore_draw_cursor(SkbKey *k)
 	if (fepmain_runningconvert())
 		return;
 
-	textimsub_tex_use(1);
+	textimsub_tex_use(TEXTIM_TEX_SKB_BUTTON);
 
-	skbcore_cursor_corners(&k->rects[k->rows[k->cur].rectIndex], k->cursorQuad, 13, k->fuwafuwa);
+	skbcore_cursor_corners(&k->rects[k->rows[k->cur].rectIndex], k->cursorQuad, CURSOR_CORNER_SIZE, k->fuwafuwa);
 
 	for (i = 0; i < 4; i++)
 		textimsub_tex_opt(color, k->x, k->y, &k->cursorQuad[i], &skbcore_g_uvCursors[i]);
@@ -854,12 +835,12 @@ void skbcore_push_shift(SkbKey *k, int toggle)
 	int state;
 
 	if (toggle == 0)
-		k->mode = (k->mode | 1) & 0x7f;
+		k->mode = (k->mode | SKB_MODE_SHIFT) & ~SKB_MODE_SHIFT_LOCK;
 	else
-		k->mode = k->mode ^ 0x81;
+		k->mode = k->mode ^ (SKB_MODE_SHIFT | SKB_MODE_SHIFT_LOCK);
 
 	state = k->mode;
-	state &= 1;
+	state &= SKB_MODE_SHIFT;
 	if (state) {
 		skb_row_set_flag(k, SKB_CODE_SHIFT, SKB_ROW_PRESSED);
 		skb_row_set_flag(k, SKB_CODE_SHIFT_2, SKB_ROW_PRESSED);
@@ -872,20 +853,21 @@ void skbcore_push_shift(SkbKey *k, int toggle)
 	skbcore_apply_inhibit(k, inhibitChar, enableChar, inhibitCtrl);
 }
 
-void skbcore_release_shift(SkbKey *k, int forceAll)
+/* Releases the latched shift (`latched`) or the one held on the pad. */
+void skbcore_release_shift(SkbKey *k, int latched)
 {
 	int state;
 
-	if (forceAll == 0) {
+	if (latched == 0) {
 		if (!(k->mode & SKB_MODE_SHIFT_LOCK))
-			k->mode &= 0x7e;
+			k->mode &= ~(SKB_MODE_SHIFT | SKB_MODE_SHIFT_LOCK);
 	} else {
 		if (k->mode & SKB_MODE_SHIFT_LOCK)
-			k->mode &= 0x7e;
+			k->mode &= ~(SKB_MODE_SHIFT | SKB_MODE_SHIFT_LOCK);
 	}
 
 	state = k->mode;
-	state &= 1;
+	state &= SKB_MODE_SHIFT;
 	if (!state) {
 		skb_row_clr_flag(k, SKB_CODE_SHIFT, SKB_ROW_PRESSED);
 		skb_row_clr_flag(k, SKB_CODE_SHIFT_2, SKB_ROW_PRESSED);
@@ -895,23 +877,21 @@ void skbcore_release_shift(SkbKey *k, int forceAll)
 	skbcore_apply_inhibit(k, inhibitChar, enableChar, inhibitCtrl);
 }
 
-/* Toggles bit 1 of k->mode (secondary shift), refreshes the control keys
- * and the inhibited lists, then sets or clears bit 1 of the row whose key in
- * the current category has code 1. */
-static void skbcore_toggle_shift2(SkbKey *k)
+/* Toggles the alternate cell set and shows its key pressed or not. */
+static void skbcore_toggle_alt(SkbKey *k)
 {
 	int state;
 
-	k->mode ^= 2;
+	k->mode ^= SKB_MODE_ALT;
 	skbcore_update_ctrl_enable(k);
 	skbcore_apply_inhibit(k, inhibitChar, enableChar, inhibitCtrl);
 
 	state = k->mode;
-	state &= 2;
+	state &= SKB_MODE_ALT;
 	if (state)
-		skb_row_set_flag(k, 1, SKB_ROW_PRESSED);
+		skb_row_set_flag(k, SKB_CODE_ALT, SKB_ROW_PRESSED);
 	else
-		skb_row_clr_flag(k, 1, SKB_ROW_PRESSED);
+		skb_row_clr_flag(k, SKB_CODE_ALT, SKB_ROW_PRESSED);
 }
 
 /* Toggles SKB_MODE_KANA (kana/alphabetic), shows the kana key pressed or not and clears the
@@ -923,9 +903,9 @@ static void skbcore_toggle_kana(SkbKey *k)
 	if (k->layout == SKB_LAYOUT_HIRAGANA)
 		return;
 
-	state = k->mode ^ 4;
+	state = k->mode ^ SKB_MODE_KANA;
 	k->mode = state;
-	state &= 4;
+	state &= SKB_MODE_KANA;
 	if (state)
 		skb_row_set_flag(k, SKB_CODE_KANA, SKB_ROW_PRESSED);
 	else
@@ -937,15 +917,12 @@ static void skbcore_toggle_kana(SkbKey *k)
 	fepmain_setskbmode(k->mode, -1);
 }
 
-/* Key press dispatcher: takes the code of the current cell (k->cur = row,
- * k->mode & 0x7f = category). Inhibited rows only play TEXTIM_SE_BACK.
- * SKB_CODE_CHARS is a "sequence" key: sends the code sequence of the cell, with
- * the two space codes 32/12288 sending the global kana or alphabetic sequence
- * instead. Every handled case leaves k->repeatCt = 1. */
+/* Runs the focused key: a function key its SKB_CODE_* action, a character key its code sequence;
+ * a space key sends the space of the input mode, or converts the preedit. */
 static void skbcore_press_key(SkbKey *k)
 {
 	int cur = k->cur;
-	int category = k->mode & 0x7f;
+	int category = k->mode & SKB_MODE_CELLS;
 	SkbCell *cell;
 	int code;
 
@@ -956,11 +933,11 @@ static void skbcore_press_key(SkbKey *k)
 
 	cell = &k->rows[cur].cells[category];
 	code = cell->code;
-	if (code != 0) {
+	if (code != SKB_CODE_CHARS) {
 		switch (code) {
-		case 1:
+		case SKB_CODE_ALT:
 			textimsub_sound(TEXTIM_SE_KEY);
-			skbcore_toggle_shift2(k);
+			skbcore_toggle_alt(k);
 			return;
 		case SKB_CODE_SHIFT:
 		case SKB_CODE_SHIFT_2:
@@ -969,74 +946,46 @@ static void skbcore_press_key(SkbKey *k)
 			return;
 		case SKB_CODE_BACKSPACE:
 			textimsub_sound(TEXTIM_SE_BACK);
-			if (SKB_LAYOUT_CONVERTS(k->layout)) {
-				if (k->mode & SKB_MODE_SHIFT)
-					fepmain_sendkey(FEP_KEY_DELETE);
-				else
-					fepmain_sendkey(FEP_KEY_BACKSPACE);
-			} else {
-				if (k->mode & SKB_MODE_SHIFT)
-					fepmain_recvkey(FEP_KEY_DELETE);
-				else
-					fepmain_recvkey(FEP_KEY_BACKSPACE);
-			}
+			skbcore_push_backspace(k);
 			break;
 		case SKB_CODE_ENTER:
-			if (fepmain_runningconvert())
+			if (fepmain_runningconvert())  /* redundant as written */
 				textimsub_sound(TEXTIM_SE_ENTER);
 			else
 				textimsub_sound(TEXTIM_SE_ENTER);
-			fepmain_sendkey((k->mode & SKB_MODE_SHIFT) ? FEP_KEY_CTRL | FEP_KEY_ENTER : FEP_KEY_ENTER);
+			skbcore_push_enter(k, k->mode & SKB_MODE_SHIFT);
 			break;
 		case SKB_CODE_UP:
-			if (fepmain_runningconvert())
+			if (fepmain_runningconvert())  /* redundant as written */
 				textimsub_sound(TEXTIM_SE_MOVE);
 			else
 				textimsub_sound(TEXTIM_SE_MOVE);
-			if (SKB_LAYOUT_CONVERTS(k->layout))
-				fepmain_sendkey((k->mode & SKB_MODE_SHIFT) ? FEP_KEY_SHIFT | FEP_KEY_UP : FEP_KEY_UP);
-			else
-				fepmain_recvkey((k->mode & SKB_MODE_SHIFT) ? FEP_KEY_SHIFT | FEP_KEY_UP : FEP_KEY_UP);
+			skbcore_push_uparrow(k);
 			break;
 		case SKB_CODE_DOWN:
-			if (fepmain_runningconvert())
+			if (fepmain_runningconvert())  /* redundant as written */
 				textimsub_sound(TEXTIM_SE_MOVE);
 			else
 				textimsub_sound(TEXTIM_SE_MOVE);
-			if (SKB_LAYOUT_CONVERTS(k->layout))
-				fepmain_sendkey(
-				    (k->mode & SKB_MODE_SHIFT) ? FEP_KEY_SHIFT | FEP_KEY_DOWN : FEP_KEY_DOWN);
-			else
-				fepmain_recvkey(
-				    (k->mode & SKB_MODE_SHIFT) ? FEP_KEY_SHIFT | FEP_KEY_DOWN : FEP_KEY_DOWN);
+			skbcore_push_downarrow(k);
 			break;
 		case SKB_CODE_LEFT:
 			textimsub_sound(TEXTIM_SE_MOVE);
-			if (SKB_LAYOUT_CONVERTS(k->layout))
-				fepmain_sendkey(
-				    (k->mode & SKB_MODE_SHIFT) ? FEP_KEY_SHIFT | FEP_KEY_LEFT : FEP_KEY_LEFT);
-			else
-				fepmain_recvkey(
-				    (k->mode & SKB_MODE_SHIFT) ? FEP_KEY_SHIFT | FEP_KEY_LEFT : FEP_KEY_LEFT);
+			skbcore_push_leftarrow(k);
 			break;
 		case SKB_CODE_RIGHT:
 			textimsub_sound(TEXTIM_SE_MOVE);
-			if (SKB_LAYOUT_CONVERTS(k->layout))
-				fepmain_sendkey(
-				    (k->mode & SKB_MODE_SHIFT) ? FEP_KEY_SHIFT | FEP_KEY_RIGHT : FEP_KEY_RIGHT);
-			else
-				fepmain_recvkey(
-				    (k->mode & SKB_MODE_SHIFT) ? FEP_KEY_SHIFT | FEP_KEY_RIGHT : FEP_KEY_RIGHT);
+			skbcore_push_rightarrow(k);
 			break;
 		case SKB_CODE_HELP:
 			if (fepmain_runningconvert())
 				break;
-			k->repeatCt = 0;
+			k->held = 0;
 			textimsub_sound(TEXTIM_SE_HELP);
 			skbmain_show_help_flag = 1;
 			skbmain_show_help_pad_status = 0;
 			skbmain_show_help_mouse_status = 0;
-			skb_dragwindow_status = 0;
+			skb_dragwindow_status = TEXTIM_DRAG_NONE;
 			current_mousecursor_key_push = -1;
 			current_mousecursor_key_push_x = -1;
 			current_mousecursor_key_push_y = -1;
@@ -1055,8 +1004,8 @@ static void skbcore_press_key(SkbKey *k)
 		case SKB_CODE_ABC_QWERTY:
 			if (fepmain_runningconvert())
 				break;
-			k->repeatCt = 0;
-			skb_dragwindow_status = 0;
+			k->held = 0;
+			skb_dragwindow_status = TEXTIM_DRAG_NONE;
 			current_mousecursor_key_push = -1;
 			current_mousecursor_key_push_x = -1;
 			current_mousecursor_key_push_y = -1;
@@ -1064,12 +1013,7 @@ static void skbcore_press_key(SkbKey *k)
 			return;
 		case SKB_CODE_DONE:
 			textimsub_sound(TEXTIM_SE_ENTER);
-			if (fepmain_havepreedit()) {
-				while (fepmain_havepreedit())
-					fepmain_sendkey(FEP_KEY_ENTER);
-			} else {
-				fepmain_sendkey(FEP_KEY_SHIFT | FEP_KEY_ENTER);
-			}
+			skbcore_push_editfinish(k);
 			break;
 		default:
 			break;
@@ -1077,25 +1021,9 @@ static void skbcore_press_key(SkbKey *k)
 	} else {
 		int first = cell->codes[0];
 
-		if (first == 32 || first == 12288) {
-			if (fepmain_havepreedit() == 0)
-				textimsub_sound(TEXTIM_SE_KEY);
-			else if (fepmain_runningconvert())
-				textimsub_sound(TEXTIM_SE_MOVE);
-			else
-				textimsub_sound(TEXTIM_SE_CONVERT);
-			{
-				int cat = k->mode & 0x7f;
-
-				if (fepmain_havepreedit() == 0) {
-					if (cat & SKB_MODE_KANA)
-						fepmain_sendkey_string(g_keyCombo_kanaSpace);
-					else
-						fepmain_sendkey_string(g_keyCombo_plainSpace);
-				} else {
-					fepmain_sendkey(32);
-				}
-			}
+		if (first == ' ' || first == IDEOGRAPHIC_SPACE) {
+			skbcore_space_sound();
+			skbcore_push_space(k);
 		} else {
 			textimsub_sound(TEXTIM_SE_KEY);
 			fepmain_sendkey_string(k->rows[cur].cells[category].codes);
@@ -1103,18 +1031,15 @@ static void skbcore_press_key(SkbKey *k)
 		skbcore_release_shift(k, 1);
 	}
 
-	k->repeatCt = 1;
+	k->held = 1;
 }
 
-/* Releases the "pressed" state of the key under the cursor (k->cur):
- * shift keys (code 2/3) go through skbcore_release_shift, the other known
- * modifiers (4..10, 12, 14) clear bit 1 of their row flag directly. Always
- * clears k->repeatCt. */
+/* Releases the focused key; a character key also releases a latched shift. */
 static void skbcore_release_key(SkbKey *k)
 {
-	int code = k->rows[k->cur].cells[k->mode & 0x7f].code;
+	int code = k->rows[k->cur].cells[k->mode & SKB_MODE_CELLS].code;
 
-	if (code != 0) {
+	if (code != SKB_CODE_CHARS) {
 		switch (code) {
 		case SKB_CODE_SHIFT:
 		case SKB_CODE_SHIFT_2:
@@ -1147,7 +1072,7 @@ static void skbcore_release_key(SkbKey *k)
 		case SKB_CODE_DONE:
 			skb_row_clr_flag(k, SKB_CODE_DONE, SKB_ROW_PRESSED);
 			break;
-		case 1:
+		case SKB_CODE_ALT:
 		default:
 			break;
 		}
@@ -1155,13 +1080,11 @@ static void skbcore_release_key(SkbKey *k)
 		skbcore_release_shift(k, 1);
 	}
 
-	k->repeatCt = 0;
+	k->held = 0;
 }
 
-/* Sends the FEP the arrow key for the move (dx = horizontal axis,
- * dy = vertical axis). On the vertical axis sends the key only during a
- * conversion (TEXTIM_SE_MOVE; otherwise TEXTIM_SE_BACK and nothing sent); on the horizontal
- * axis always sends it. */
+/* Sends the arrow keys of a pad move during a conversion; without one, up and down only play
+ * TEXTIM_SE_BACK. */
 static void skbcore_send_arrow(SkbKey *k, int dx, int dy)
 {
 	if (dx == 0 && dy == 0)
@@ -1169,45 +1092,29 @@ static void skbcore_send_arrow(SkbKey *k, int dx, int dy)
 	if (dy < 0) {
 		if (fepmain_runningconvert()) {
 			textimsub_sound(TEXTIM_SE_MOVE);
-			if (SKB_LAYOUT_CONVERTS(k->layout))
-				fepmain_sendkey((k->mode & SKB_MODE_SHIFT) ? FEP_KEY_SHIFT | FEP_KEY_UP : FEP_KEY_UP);
-			else
-				fepmain_recvkey((k->mode & SKB_MODE_SHIFT) ? FEP_KEY_SHIFT | FEP_KEY_UP : FEP_KEY_UP);
+			skbcore_push_uparrow(k);
 		} else {
 			textimsub_sound(TEXTIM_SE_BACK);
 		}
 	} else if (dy > 0) {
 		if (fepmain_runningconvert()) {
 			textimsub_sound(TEXTIM_SE_MOVE);
-			if (SKB_LAYOUT_CONVERTS(k->layout))
-				fepmain_sendkey(
-				    (k->mode & SKB_MODE_SHIFT) ? FEP_KEY_SHIFT | FEP_KEY_DOWN : FEP_KEY_DOWN);
-			else
-				fepmain_recvkey(
-				    (k->mode & SKB_MODE_SHIFT) ? FEP_KEY_SHIFT | FEP_KEY_DOWN : FEP_KEY_DOWN);
+			skbcore_push_downarrow(k);
 		} else {
 			textimsub_sound(TEXTIM_SE_BACK);
 		}
 	}
 	if (dx < 0) {
 		textimsub_sound(TEXTIM_SE_MOVE);
-		if (SKB_LAYOUT_CONVERTS(k->layout))
-			fepmain_sendkey((k->mode & SKB_MODE_SHIFT) ? FEP_KEY_SHIFT | FEP_KEY_LEFT : FEP_KEY_LEFT);
-		else
-			fepmain_recvkey((k->mode & SKB_MODE_SHIFT) ? FEP_KEY_SHIFT | FEP_KEY_LEFT : FEP_KEY_LEFT);
+		skbcore_push_leftarrow(k);
 	} else if (dx > 0) {
 		textimsub_sound(TEXTIM_SE_MOVE);
-		if (SKB_LAYOUT_CONVERTS(k->layout))
-			fepmain_sendkey((k->mode & SKB_MODE_SHIFT) ? FEP_KEY_SHIFT | FEP_KEY_RIGHT : FEP_KEY_RIGHT);
-		else
-			fepmain_recvkey((k->mode & SKB_MODE_SHIFT) ? FEP_KEY_SHIFT | FEP_KEY_RIGHT : FEP_KEY_RIGHT);
+		skbcore_push_rightarrow(k);
 	}
 }
 
-/* Moves k->cur (selected row) along the row->nav[dir] chain (0/1 = dy
- * axis, 2/3 = dx axis); after the initial move (|count| steps), if the row
- * reached is disabled (flags & 0x10) follows the chain for up to 30 steps
- * looking for an enabled row, otherwise restores the starting row. */
+/* Moves the focus |dy| and then |dx| keys along the nav links, skipping hidden keys; if no visible
+ * key comes within NAV_MAX_LINKS links, that move is undone. */
 void skbcore_move_cursor(SkbKey *k, int dx, int dy)
 {
 	int idx, attempt, saved, dir;
@@ -1218,14 +1125,14 @@ void skbcore_move_cursor(SkbKey *k, int dx, int dy)
 	if (dy != 0) {
 		saved = k->cur;
 		if (dy < 0) {
-			dir = 0;
+			dir = SKB_NAV_UP;
 			while (dy < 0) {
 				k->cur = k->rows[k->cur].nav[dir];
 				dy++;
 			}
 		} else {
-			dir = 1;
-			if (dy > 0) {
+			dir = SKB_NAV_DOWN;
+			if (dy > 0) {  /* redundant as written */
 				do {
 					k->cur = k->rows[k->cur].nav[dir];
 				} while (--dy != 0);
@@ -1233,28 +1140,28 @@ void skbcore_move_cursor(SkbKey *k, int dx, int dy)
 		}
 
 		idx = k->cur;
-		for (attempt = 0; attempt < 30; attempt++) {
+		for (attempt = 0; attempt < NAV_MAX_LINKS; attempt++) {
 			if (!(k->rows[idx].flags & SKB_ROW_HIDDEN)) {
 				k->cur = idx;
 				break;
 			}
 			idx = k->rows[idx].nav[dir];
 		}
-		if (attempt >= 30)
+		if (attempt >= NAV_MAX_LINKS)
 			k->cur = saved;
 	}
 
 	if (dx != 0) {
 		saved = k->cur;
 		if (dx < 0) {
-			dir = 2;
+			dir = SKB_NAV_LEFT;
 			while (dx < 0) {
 				k->cur = k->rows[k->cur].nav[dir];
 				dx++;
 			}
 		} else {
-			dir = 3;
-			if (dx > 0) {
+			dir = SKB_NAV_RIGHT;
+			if (dx > 0) {  /* redundant as written */
 				do {
 					k->cur = k->rows[k->cur].nav[dir];
 				} while (--dx != 0);
@@ -1262,25 +1169,22 @@ void skbcore_move_cursor(SkbKey *k, int dx, int dy)
 		}
 
 		idx = k->cur;
-		for (attempt = 0; attempt < 30; attempt++) {
+		for (attempt = 0; attempt < NAV_MAX_LINKS; attempt++) {
 			if (!(k->rows[idx].flags & SKB_ROW_HIDDEN)) {
 				k->cur = idx;
 				break;
 			}
 			idx = k->rows[idx].nav[dir];
 		}
-		if (attempt >= 30)
+		if (attempt >= NAV_MAX_LINKS)
 			k->cur = saved;
 	}
 
-	k->repeatCt = 0;
+	k->held = 0;
 }
 
-/*
- * Pad input common to all layouts: turns the three button sets (press, repeat, release)
- * into actions on the special rows of the keyboard. The current buttons (cur) are
- * not used.
- */
+/* Pad shortcuts of every keyboard: R1 shift, L2 and R2 left and right, triangle space, square
+ * Backspace, select the next keyboard, start done, cross Escape. */
 void skbcore_updatepad_common(SkbKey *k, int cur, int press, int repeat, int release)
 {
 	int pressSelect;
@@ -1322,10 +1226,7 @@ void skbcore_updatepad_common(SkbKey *k, int cur, int press, int repeat, int rel
 	if (repeatL2) {
 		textimsub_sound(TEXTIM_SE_MOVE);
 		skb_row_set_flag(k, SKB_CODE_LEFT, SKB_ROW_PRESSED);
-		if (SKB_LAYOUT_CONVERTS(k->layout))
-			fepmain_sendkey((k->mode & SKB_MODE_SHIFT) ? FEP_KEY_SHIFT | FEP_KEY_LEFT : FEP_KEY_LEFT);
-		else
-			fepmain_recvkey((k->mode & SKB_MODE_SHIFT) ? FEP_KEY_SHIFT | FEP_KEY_LEFT : FEP_KEY_LEFT);
+		skbcore_push_leftarrow(k);
 	}
 	if (releaseL2) {
 		skb_row_clr_flag(k, SKB_CODE_LEFT, SKB_ROW_PRESSED);
@@ -1336,32 +1237,24 @@ void skbcore_updatepad_common(SkbKey *k, int cur, int press, int repeat, int rel
 	if (repeatR2) {
 		textimsub_sound(TEXTIM_SE_MOVE);
 		skb_row_set_flag(k, SKB_CODE_RIGHT, SKB_ROW_PRESSED);
-		if (SKB_LAYOUT_CONVERTS(k->layout))
-			fepmain_sendkey((k->mode & SKB_MODE_SHIFT) ? FEP_KEY_SHIFT | FEP_KEY_RIGHT : FEP_KEY_RIGHT);
-		else
-			fepmain_recvkey((k->mode & SKB_MODE_SHIFT) ? FEP_KEY_SHIFT | FEP_KEY_RIGHT : FEP_KEY_RIGHT);
+		skbcore_push_rightarrow(k);
 	}
 	if (releaseR2) {
 		skb_row_clr_flag(k, SKB_CODE_RIGHT, SKB_ROW_PRESSED);
 	}
 	if (pressTriangle) {
-		skbcore_on_state_key(k, g_skbSeqA, 2);
-		skbcore_on_state_key(k, g_skbSeqB, 2);
+		skbcore_on_state_key(k, g_spaceKey, SKB_ROW_PRESSED);
+		skbcore_on_state_key(k, g_ideoSpaceKey, SKB_ROW_PRESSED);
 	}
 	if (repeatTriangle) {
-		if (fepmain_havepreedit() == 0)
-			textimsub_sound(TEXTIM_SE_KEY);
-		else if (fepmain_runningconvert())
-			textimsub_sound(TEXTIM_SE_MOVE);
-		else
-			textimsub_sound(TEXTIM_SE_CONVERT);
-		skbcore_on_state_key(k, g_skbSeqA, 2);
-		skbcore_on_state_key(k, g_skbSeqB, 2);
+		skbcore_space_sound();
+		skbcore_on_state_key(k, g_spaceKey, SKB_ROW_PRESSED);
+		skbcore_on_state_key(k, g_ideoSpaceKey, SKB_ROW_PRESSED);
 		skbcore_push_space(k);
 	}
 	if (releaseTriangle) {
-		skbcore_off_state_key(k, g_skbSeqA, 2);
-		skbcore_off_state_key(k, g_skbSeqB, 2);
+		skbcore_off_state_key(k, g_spaceKey, SKB_ROW_PRESSED);
+		skbcore_off_state_key(k, g_ideoSpaceKey, SKB_ROW_PRESSED);
 	}
 	if (pressSquare) {
 		skb_row_set_flag(k, SKB_CODE_BACKSPACE, SKB_ROW_PRESSED);
@@ -1369,34 +1262,19 @@ void skbcore_updatepad_common(SkbKey *k, int cur, int press, int repeat, int rel
 	if (repeatSquare) {
 		textimsub_sound(TEXTIM_SE_BACK);
 		skb_row_set_flag(k, SKB_CODE_BACKSPACE, SKB_ROW_PRESSED);
-		if (SKB_LAYOUT_CONVERTS(k->layout)) {
-			if (k->mode & SKB_MODE_SHIFT)
-				fepmain_sendkey(FEP_KEY_DELETE);
-			else
-				fepmain_sendkey(FEP_KEY_BACKSPACE);
-		} else {
-			if (k->mode & SKB_MODE_SHIFT)
-				fepmain_recvkey(FEP_KEY_DELETE);
-			else
-				fepmain_recvkey(FEP_KEY_BACKSPACE);
-		}
+		skbcore_push_backspace(k);
 	}
 	if (releaseSquare) {
 		skb_row_clr_flag(k, SKB_CODE_BACKSPACE, SKB_ROW_PRESSED);
 	}
 	if (pressSelect) {
-		k->repeatCt = 0;
+		k->held = 0;
 		skbmain_modebar_next();
 		return;
 	}
 	if (press & TEXTIM_PAD_START) {
 		textimsub_sound(TEXTIM_SE_ENTER);
-		if (fepmain_havepreedit()) {
-			while (fepmain_havepreedit())
-				fepmain_sendkey(FEP_KEY_ENTER);
-		} else {
-			fepmain_sendkey(FEP_KEY_SHIFT | FEP_KEY_ENTER);
-		}
+		skbcore_push_editfinish(k);
 		skb_row_set_flag(k, SKB_CODE_DONE, SKB_ROW_PRESSED);
 	}
 	if (release & TEXTIM_PAD_START) {
@@ -1404,44 +1282,39 @@ void skbcore_updatepad_common(SkbKey *k, int cur, int press, int repeat, int rel
 	}
 	if (press & TEXTIM_PAD_CROSS) {
 		textimsub_sound(TEXTIM_SE_CANCEL);
-		skbmain_show_help_flag = 0;
-		skbmain_show_help_pad_status = 0;
-		skbcore_init_special_key(k, 1);
-		fepmain_sendkey(FEP_KEY_ESCAPE);
+		skbcore_push_esc(k);
 	}
 }
 
-/*
- * Mouse/pointer handling on the software keyboard: window drag, hit test of
- * the key row under the cursor, and key push/release.
- */
-int skbcore_updatemouse(SkbKey *k, TextIMMouse *m, int ret)
+/* Mouse input: window drag, then the key under the mouse, pressed on a click. Returns `used`, set
+ * when the event was taken. */
+int skbcore_updatemouse(SkbKey *k, TextIMMouse *m, int used)
 {
 	int found = -1;
 	unsigned int i;
-	int e;
+	int button;
 
 	k->hover = -1;
-	if (skb_dragwindow_status > 0) {
-		if (!(TextIM_arg.flags & 1)) {
-			skb_dragwindow_status = 0;
+	if (skb_dragwindow_status > TEXTIM_DRAG_NONE) {
+		if (!(TextIM_arg.flags & TEXTIM_FLAG_DRAG_SKB)) {
+			skb_dragwindow_status = TEXTIM_DRAG_NONE;
 		} else {
-			int slack = TextIM_arg.dragThreshold;
+			int threshold = TextIM_arg.dragThreshold;
 			int dx = skb_mouse_pos.x - skb_dragwindow_mousepos_x;
 			int dy;
-			if (dx * dx > slack * slack)
-				skb_dragwindow_status = 2;
+			if (dx * dx > threshold * threshold)
+				skb_dragwindow_status = TEXTIM_DRAG_MOVING;
 			dy = skb_mouse_pos.y - skb_dragwindow_mousepos_y;
-			if (dy * dy > slack * slack)
-				skb_dragwindow_status = 2;
-			if (skb_dragwindow_status >= 2) {
+			if (dy * dy > threshold * threshold)
+				skb_dragwindow_status = TEXTIM_DRAG_MOVING;
+			if (skb_dragwindow_status >= TEXTIM_DRAG_MOVING) {
 				skbmain_move(skb_dragwindow_orgpos_x + dx, skb_dragwindow_orgpos_y + dy, 1);
-				ret = 1;
+				used = 1;
 			}
 		}
 	}
 
-	if (ret == 0) {
+	if (used == 0) {
 		for (i = 0; i < (unsigned int)k->rowCount; i++) {
 			SkbRow *row = &k->rows[i];
 			if (!(row->flags & (SKB_ROW_INHIBITED | SKB_ROW_HIDDEN | SKB_ROW_CHART))) {
@@ -1451,21 +1324,21 @@ int skbcore_updatemouse(SkbKey *k, TextIMMouse *m, int ret)
 				if (enable) {
 					if (textimsub_mousecheck_opt(k->x, k->y, &k->rects[row->rectIndex])) {
 						found = i;
-						ret = 1;
-						goto after;
+						used = 1;
+						goto click;
 					}
 				}
 			}
 		}
 	}
-after:
+click:
 	if (m == 0)
-		goto tail;
-	e = m->button;
-	if (e != 0)
-		goto pressed;
+		goto hover;
+	button = m->button;
+	if (button != TEXTIM_MOUSE_DOWN)
+		goto released;
 
-	skb_dragwindow_status = 0;
+	skb_dragwindow_status = TEXTIM_DRAG_NONE;
 	if (found >= 0) {
 		mouse_repeat_ct = 0;
 		k->cur = found;
@@ -1475,7 +1348,7 @@ after:
 		skbcore_press_key(k);
 		goto done;
 	}
-	if (ret != 0)
+	if (used != 0)
 		goto done;
 	if (skb_mouse_pos.x < k->x)
 		goto done;
@@ -1487,25 +1360,25 @@ after:
 		goto done;
 	if (fepmain_runningconvert())
 		goto done;
-	skb_dragwindow_status = 1;
+	skb_dragwindow_status = TEXTIM_DRAG_PRESSED;
 	skb_dragwindow_orgpos_x = k->x;
 	skb_dragwindow_orgpos_y = k->y;
 	skb_dragwindow_mousepos_x = skb_mouse_pos.x;
 	skb_dragwindow_mousepos_y = skb_mouse_pos.y;
 	goto done;
 
-pressed:
-	if (e != 1)
-		goto tail;
+released:
+	if (button != TEXTIM_MOUSE_UP)
+		goto hover;
 	if (current_mousecursor_key_push != -1)
 		skbcore_release_key(k);
 	current_mousecursor_key_push = -1;
 	current_mousecursor_key_push_x = -1;
 	current_mousecursor_key_push_y = -1;
-	skb_dragwindow_status = 0;
+	skb_dragwindow_status = TEXTIM_DRAG_NONE;
 	goto done;
 
-tail:
+hover:
 	if (found < 0)
 		goto done;
 	if (current_mousecursor_key_push >= 0)
@@ -1514,11 +1387,11 @@ tail:
 		goto done;
 	if (skb_dragwindow_status)
 		goto done;
-	if (TextIM_arg.keepFocus)
+	if (TextIM_arg.focusFollowsMouse)
 		k->cur = found;
 	k->hover = found;
 done:
-	return ret;
+	return used;
 }
 
 void skbcore_deleteresource_noreuse(SkbKey *k)

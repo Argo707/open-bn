@@ -7,6 +7,8 @@
 
 struct TextIMMouse;
 
+#define FEPLIST_MAX_CANDS 300  /* candidates the list can hold */
+
 int feplist_setcurrent(int index, int count);
 void feplist_draw(void);
 int feplist_close(void);
@@ -18,6 +20,6 @@ int feplist_checkshown(void);
 int feplist_setstring(int index, int count, int *lens, short **texts);
 int feplist_exec(void);
 int feplist_move(int x, int y, int w, int h);
-int feplist_updatemouse(struct TextIMMouse *m, int ret);
+int feplist_updatemouse(struct TextIMMouse *m, int used);
 
 #endif

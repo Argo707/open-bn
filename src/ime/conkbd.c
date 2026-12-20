@@ -13,31 +13,44 @@
 #include <unistd.h>
 #include <sys/ioctl.h>
 #include <linux/kd.h>
+#include <linux/keyboard.h>
 #include "textim_glob.h"
 #include "conkbd.h"
 #include "fepbar.h"
 #include "fepmain.h"
 #include "skbmain.h"
 
+/* Keycodes of the JP106 keyboard in medium-raw mode. */
+#define KEYCODE_ESC 1
+#define KEYCODE_CARET 13 /* ^ and ~ */
+#define KEYCODE_BACKSPACE 14
+#define KEYCODE_TAB 15
+#define KEYCODE_AT 26      /* @ and ` */
+#define KEYCODE_ZENKAKU 41 /* Hankaku/Zenkaku */
+#define KEYCODE_RO 89      /* \ and _ */
+#define KEYCODE_HENKAN 92
+#define KEYCODE_MUHENKAN 94
+#define KEYCODE_KANA 126 /* Katakana/Hiragana, bound by conkbd_mapupdate */
 
-#define CONKBD_NOSUCHMAP  639   /* K_NOSUCHMAP  */
-#define CONKBD_SPEC126    638   /* K(KT_SPEC,126) */
+#define SCANCODE_KANA 0x70 /* Katakana/Hiragana */
 
+/* Scancodes read from the tty in one call. */
+#define CONKBD_READ_MAX 16
 
-static int g_conOrigKbdMode;      /* keyboard mode before conkbd_init */
+static int g_conOrigKbdMode;            /* keyboard mode before conkbd_init */
 static struct termios g_conOrigTermios; /* termios before conkbd_init */
-static unsigned char g_conKeyBuf[16];
-static int g_keyToIndex[256];   /* scancode -> key index, -1 = unmapped */
-static int g_indexToKey[256];   /* key index -> scancode */
-static int g_keyCount;
-static int g_keySpecCount;
-static int g_conLedInit;       /* modifier and lock bits */
+static unsigned char g_conKeyBuf[CONKBD_READ_MAX];
+static int g_keymapIndex[MAX_NR_KEYMAPS]; /* unused, but part of the layout */
+static int g_keymaps[MAX_NR_KEYMAPS];     /* numbers of the keymaps the kernel has */
+static int g_keymapCount;
+static int g_keymapAllocCount; /* unused, but part of the layout */
+static int g_shiftState;       /* 1 << KG_* of the modifiers held */
 static int g_kanaLock;
 static int g_kanaLockFix;
-static char g_conKbdLed;       /* KDGKBLED state */
+static char g_conKbdLed; /* LED_* state */
 
-/* X11 half-width katakana keysym (0xFF61..0xFF9F) -> ASCII key of the
-   romaji row, 62 entries and a {0, 0} terminator. */
+/* Kana input: the half-width katakana (U+FF61..U+FF9F) of each key of the JIS layout, by the character the
+ * keymap gives for the key. 62 entries and a {0, 0} terminator. */
 struct conkbd_kanamap {
 	int kana;
 	int key;
@@ -45,55 +58,56 @@ struct conkbd_kanamap {
 
 /* clang-format off */
 static struct conkbd_kanamap g_conKanaMap[63] = {
-	{ 0xff87, 0x31 }, { 0xff8c, 0x32 }, { 0xff71, 0x33 }, { 0xff73, 0x34 },
-	{ 0xff74, 0x35 }, { 0xff75, 0x36 }, { 0xff94, 0x37 }, { 0xff95, 0x38 },
-	{ 0xff96, 0x39 }, { 0xff9c, 0x30 }, { 0xff8e, 0x2d }, { 0xff8d, 0x5e },
-	{ 0xff80, 0x71 }, { 0xff83, 0x77 }, { 0xff72, 0x65 }, { 0xff7d, 0x72 },
-	{ 0xff76, 0x74 }, { 0xff9d, 0x79 }, { 0xff85, 0x75 }, { 0xff86, 0x69 },
-	{ 0xff97, 0x6f }, { 0xff7e, 0x70 }, { 0xff9e, 0x40 }, { 0xff9f, 0x5b },
-	{ 0xff81, 0x61 }, { 0xff84, 0x73 }, { 0xff7c, 0x64 }, { 0xff8a, 0x66 },
-	{ 0xff77, 0x67 }, { 0xff78, 0x68 }, { 0xff8f, 0x6a }, { 0xff89, 0x6b },
-	{ 0xff98, 0x6c }, { 0xff9a, 0x3b }, { 0xff79, 0x3a }, { 0xff91, 0x5d },
-	{ 0xff82, 0x7a }, { 0xff7b, 0x78 }, { 0xff7f, 0x63 }, { 0xff8b, 0x76 },
-	{ 0xff7a, 0x62 }, { 0xff90, 0x6e }, { 0xff93, 0x6d }, { 0xff88, 0x2c },
-	{ 0xff99, 0x2e }, { 0xff92, 0x2f }, { 0xff9b, 0x5c }, { 0xff67, 0x23 },
-	{ 0xff69, 0x24 }, { 0xff6a, 0x25 }, { 0xff6b, 0x26 }, { 0xff6c, 0x27 },
-	{ 0xff6d, 0x28 }, { 0xff6e, 0x29 }, { 0xff66, 0x7e }, { 0xff68, 0x45 },
-	{ 0xff62, 0x7b }, { 0xff63, 0x7d }, { 0xff6f, 0x5a }, { 0xff64, 0x3c },
-	{ 0xff61, 0x3e }, { 0xff65, 0x3f }, { 0, 0 },
+	{ 0xff87, '1' }, { 0xff8c, '2' }, { 0xff71, '3' }, { 0xff73, '4' },
+	{ 0xff74, '5' }, { 0xff75, '6' }, { 0xff94, '7' }, { 0xff95, '8' },
+	{ 0xff96, '9' }, { 0xff9c, '0' }, { 0xff8e, '-' }, { 0xff8d, '^' },
+	{ 0xff80, 'q' }, { 0xff83, 'w' }, { 0xff72, 'e' }, { 0xff7d, 'r' },
+	{ 0xff76, 't' }, { 0xff9d, 'y' }, { 0xff85, 'u' }, { 0xff86, 'i' },
+	{ 0xff97, 'o' }, { 0xff7e, 'p' }, { 0xff9e, '@' }, { 0xff9f, '[' },
+	{ 0xff81, 'a' }, { 0xff84, 's' }, { 0xff7c, 'd' }, { 0xff8a, 'f' },
+	{ 0xff77, 'g' }, { 0xff78, 'h' }, { 0xff8f, 'j' }, { 0xff89, 'k' },
+	{ 0xff98, 'l' }, { 0xff9a, ';' }, { 0xff79, ':' }, { 0xff91, ']' },
+	{ 0xff82, 'z' }, { 0xff7b, 'x' }, { 0xff7f, 'c' }, { 0xff8b, 'v' },
+	{ 0xff7a, 'b' }, { 0xff90, 'n' }, { 0xff93, 'm' }, { 0xff88, ',' },
+	{ 0xff99, '.' }, { 0xff92, '/' }, { 0xff9b, '\\' }, { 0xff67, '#' },
+	{ 0xff69, '$' }, { 0xff6a, '%' }, { 0xff6b, '&' }, { 0xff6c, '\'' },
+	{ 0xff6d, '(' }, { 0xff6e, ')' }, { 0xff66, '~' }, { 0xff68, 'E' },
+	{ 0xff62, '{' }, { 0xff63, '}' }, { 0xff6f, 'Z' }, { 0xff64, '<' },
+	{ 0xff61, '>' }, { 0xff65, '?' }, { 0, 0 },
 };
 /* clang-format on */
 
-static int g_conKanaPending = 1;
+static int g_conFirstInit = 1;
 static int g_conTtyFd = -1;
-static int g_conOpenFlag = 0;     /* tty fd is ours to close */
+static int g_conOpenFlag = 0; /* tty fd is ours to close */
 
-/* Special key handlers, indexed by keysym type (KT_*). */
-static int conkbd_key_latin(int key, int up, int mod);
-static int conkbd_key_fn(int key, int up, int mod);
-static int conkbd_key_led(int key, int up, int mod);
-static int conkbd_key_pad(int key, int up, int mod);
-static int conkbd_key_dead(int key, int up, int mod);
-static int conkbd_key_cons(int key, int up, int mod);
-static int conkbd_key_fnrow(int key, int up, int mod);
-static int conkbd_key_setbit(int key, int up, int mod);
-static int conkbd_key_space(int key, int up, int mod);
-static int conkbd_key_ascii(int key, int up, int mod);
-static int conkbd_key_lock(int key, int up, int mod);
-static int conkbd_key_letter(int key, int up, int mod);
+/* Keysym handlers, indexed by keysym type (KT_*): the value of the keysym, nonzero on release, and the
+ * keycode. They return the code of the key, 0 for none. */
+static int conkbd_key_latin(int value, int up, int keycode);
+static int conkbd_key_fn(int value, int up, int keycode);
+static int conkbd_key_spec(int value, int up, int keycode);
+static int conkbd_key_pad(int value, int up, int keycode);
+static int conkbd_key_dead(int value, int up, int keycode);
+static int conkbd_key_cons(int value, int up, int keycode);
+static int conkbd_key_cur(int value, int up, int keycode);
+static int conkbd_key_shift(int value, int up, int keycode);
+static int conkbd_key_meta(int value, int up, int keycode);
+static int conkbd_key_ascii(int value, int up, int keycode);
+static int conkbd_key_lock(int value, int up, int keycode);
+static int conkbd_key_letter(int value, int up, int keycode);
 
-typedef int (*conkbd_keyfn)(int key, int up, int mod);
+typedef int (*conkbd_keyfn)(int value, int up, int keycode);
 
-static conkbd_keyfn g_conKeyHandlers[12] = {
+static conkbd_keyfn g_conKeyHandlers[KT_LETTER + 1] = {
 	conkbd_key_latin,
 	conkbd_key_fn,
-	conkbd_key_led,
+	conkbd_key_spec,
 	conkbd_key_pad,
 	conkbd_key_dead,
 	conkbd_key_cons,
-	conkbd_key_fnrow,
-	conkbd_key_setbit,
-	conkbd_key_space,
+	conkbd_key_cur,
+	conkbd_key_shift,
+	conkbd_key_meta,
 	conkbd_key_ascii,
 	conkbd_key_lock,
 	conkbd_key_letter,
@@ -102,7 +116,7 @@ static conkbd_keyfn g_conKeyHandlers[12] = {
 unsigned short myUsbKeyboard_LastPseudoPadData = 0;
 
 /* PS2 pad button masks, in the order of the g_padKeys lists. */
-static unsigned short g_padBit[16] = {
+static unsigned short g_padBit[TEXTIM_PAD_BUTTONS] = {
 	TEXTIM_PAD_L1,
 	TEXTIM_PAD_L2,
 	TEXTIM_PAD_L3,
@@ -121,7 +135,7 @@ static unsigned short g_padBit[16] = {
 	TEXTIM_PAD_SQUARE,
 };
 
-/* One NUL-terminated list of keycodes per pad button. */
+/* One 0-terminated list of FEP_KEY_* codes per pad button. */
 /* clang-format off */
 static unsigned short g_padKeys[34] = {
 	FEP_KEY_F(1), 0,
@@ -143,12 +157,8 @@ static unsigned short g_padKeys[34] = {
 };
 /* clang-format on */
 
-/* key lists in use, set by myUsbKeyboard_Init */
+/* Key lists in use, set by myUsbKeyboard_Init. */
 static unsigned short *myUsbKeyboard_bindings = g_padKeys;
-
-#define KDGKBTYPE 0x4B33
-#define KB_84  1
-#define KB_101 2
 
 static __inline__ int is_a_console(int fd)
 {
@@ -175,9 +185,9 @@ static __inline__ int open_a_console(const char *fnam)
 }
 
 /* Opens the console tty, as getfd() of kbd/console-tools: tries /dev/tty,
-   /dev/tty0 and /dev/console, keeping the first one KDGKBTYPE accepts as a
-   keyboard, and falls back to fds 0..2, in which case *opened = 0 (the fd
-   must not be closed by conkbd_shutdown). */
+ * /dev/tty0 and /dev/console, keeping the first one KDGKBTYPE accepts as a
+ * keyboard, and falls back to fds 0..2, in which case *opened = 0 (the fd
+ * must not be closed by conkbd_shutdown). */
 static int conkbd_opentty(int *opened)
 {
 	int fd;
@@ -199,30 +209,30 @@ static int conkbd_opentty(int *opened)
 	return -1;
 }
 
-/* Romaji to katakana: with the kana lock on, looks the ASCII key up in
-   g_conKanaMap and returns kana - 0xFEC0; otherwise applies six (key,
-   modifier) exceptions and passes the key through. */
-static int conkbd_key_latin(int key, int up, int mod)
+/* Characters. Without Ctrl and with the kana lock on, a printable key gives its katakana from g_conKanaMap as
+ * a JIS X 0201 byte, or nothing; otherwise the character passes through, except for the keys that the keymap
+ * gives as a control character or a space, told apart by keycode. */
+static int conkbd_key_latin(int value, int up, int keycode)
 {
 	if (!up) {
-		if ((g_conLedInit & 4) || g_kanaLock == 0 || key < 33 || key == 127) {
-			if (key == 0 && mod == 26)
-				return 0xfff7;
-			if (key == 27 && mod == 41)
-				return 0xfff0;
-			if (key == 32) {
-				if (mod == 94)
-					return 0xfff1;
-				if (mod == 92)
-					return 0xfff2;
+		if ((g_shiftState & (1 << KG_CTRL)) || g_kanaLock == 0 || value <= ' ' || value == CONKBD_KEY_DELETE) {
+			if (value == 0 && keycode == KEYCODE_AT)
+				return CONKBD_KEY_CTRL_AT;
+			if (value == 27 && keycode == KEYCODE_ZENKAKU)
+				return CONKBD_KEY_ZENKAKU;
+			if (value == ' ') {
+				if (keycode == KEYCODE_MUHENKAN)
+					return CONKBD_KEY_MUHENKAN;
+				if (keycode == KEYCODE_HENKAN)
+					return CONKBD_KEY_HENKAN;
 			}
-			if (key == 8 && mod == 14)
+			if (value == '\b' && keycode == KEYCODE_BACKSPACE)
 				return CONKBD_KEY_BACKSPACE;
-			if (key == 9 && mod == 15)
+			if (value == '\t' && keycode == KEYCODE_TAB)
 				return CONKBD_KEY_TAB;
-			if (key == 27 && mod == 1)
+			if (value == 27 && keycode == KEYCODE_ESC)
 				return CONKBD_KEY_ESCAPE;
-			return key;
+			return value;
 		}
 
 		{
@@ -230,12 +240,14 @@ static int conkbd_key_latin(int key, int up, int mod)
 			int k;
 
 			for (i = 0; g_conKanaMap[i].key != 0; i++) {
-				if (g_conKanaMap[i].key == key) {
+				if (g_conKanaMap[i].key == value) {
 					k = g_conKanaMap[i].kana;
+					/* The ~ of the ^ key has no kana */
 					if (k == 0xff66)
-						k = (mod != 0x0d) ? k : 0;
+						k = (keycode != KEYCODE_CARET) ? k : 0;
+					/* RO only on the Ro key; the other \ (Yen) gives the prolonged sound mark */
 					if (k == 0xff9b)
-						k = (mod == 0x59) ? k : 0xff70;
+						k = (keycode == KEYCODE_RO) ? k : 0xff70;
 					return k ? k - 0xfec0 : 0;
 				}
 			}
@@ -245,163 +257,162 @@ static int conkbd_key_latin(int key, int up, int mod)
 	return 0;
 }
 
-/* "Kana" keys -> negative internal codes. */
-static int conkbd_key_fn(int key, int up, int mod)
+/* Function and editing keys. F13..F24 and F25..F36 count as F1..F12. */
+static int conkbd_key_fn(int value, int up, int keycode)
 {
 	if (up)
 		return 0;
-	switch (key) {
-	case 29:
+	switch (value) {
+	case KVAL(K_PAUSE):
 		return 0;
-	case 0:
-	case 12:
-	case 34:
+	case KVAL(K_F1):
+	case KVAL(K_F13):
+	case KVAL(K_F25):
 		return CONKBD_KEY_F(1);
-	case 1:
-	case 13:
-	case 35:
-		return (mod != 0x29) ? CONKBD_KEY_F(2) : 0xfff0;
-	case 2:
-	case 14:
-	case 36:
+	case KVAL(K_F2):
+	case KVAL(K_F14):
+	case KVAL(K_F26):
+		return (keycode != KEYCODE_ZENKAKU) ? CONKBD_KEY_F(2) : CONKBD_KEY_ZENKAKU;
+	case KVAL(K_F3):
+	case KVAL(K_F15):
+	case KVAL(K_F27):
 		return CONKBD_KEY_F(3);
-	case 3:
-	case 15:
-	case 37:
+	case KVAL(K_F4):
+	case KVAL(K_F16):
+	case KVAL(K_F28):
 		return CONKBD_KEY_F(4);
-	case 4:
-	case 16:
-	case 38:
+	case KVAL(K_F5):
+	case KVAL(K_F17):
+	case KVAL(K_F29):
 		return CONKBD_KEY_F(5);
-	case 5:
-	case 17:
-	case 39:
+	case KVAL(K_F6):
+	case KVAL(K_F18):
+	case KVAL(K_F30):
 		return CONKBD_KEY_F(6);
-	case 6:
-	case 18:
-	case 40:
+	case KVAL(K_F7):
+	case KVAL(K_F19):
+	case KVAL(K_F31):
 		return CONKBD_KEY_F(7);
-	case 7:
-	case 19:
-	case 41:
+	case KVAL(K_F8):
+	case KVAL(K_F20):
+	case KVAL(K_F32):
 		return CONKBD_KEY_F(8);
-	case 8:
-	case 30:
-	case 42:
-		return (mod != 0x5e) ? CONKBD_KEY_F(9) : 0xfff1;
-	case 9:
-	case 31:
-	case 43:
-		return (mod != 0x5c) ? CONKBD_KEY_F(10) : 0xfff2;
-	case 10:
-	case 32:
-	case 44:
+	case KVAL(K_F9):
+	case KVAL(K_F21):
+	case KVAL(K_F33):
+		return (keycode != KEYCODE_MUHENKAN) ? CONKBD_KEY_F(9) : CONKBD_KEY_MUHENKAN;
+	case KVAL(K_F10):
+	case KVAL(K_F22):
+	case KVAL(K_F34):
+		return (keycode != KEYCODE_HENKAN) ? CONKBD_KEY_F(10) : CONKBD_KEY_HENKAN;
+	case KVAL(K_F11):
+	case KVAL(K_F23):
+	case KVAL(K_F35):
 		return CONKBD_KEY_F(11);
-	case 11:
-	case 33:
-	case 45:
+	case KVAL(K_F12):
+	case KVAL(K_F24):
+	case KVAL(K_F36):
 		return CONKBD_KEY_F(12);
-	case 20:
+	case KVAL(K_FIND):
 		return CONKBD_KEY_HOME;
-	case 21:
+	case KVAL(K_INSERT):
 		return CONKBD_KEY_INSERT;
-	case 22:
-		return 8;
-	case 23:
+	case KVAL(K_REMOVE):
+		return '\b';
+	case KVAL(K_SELECT):
 		return CONKBD_KEY_END;
-	case 24:
+	case KVAL(K_PGUP):
 		return CONKBD_KEY_PAGE_UP;
-	case 25:
+	case KVAL(K_PGDN):
 		return CONKBD_KEY_PAGE_DOWN;
 	}
 	return 0;
 }
 
-/* Numeric keypad: keys 10..14 are the operators; the others map to the
-   cursor or digit table depending on the NumLock LED. */
-static int conkbd_key_pad(int key, int up, int mod)
+/* Numeric keypad: the operators, then the editing keys or the digits as Num Lock (inverted by Shift) says. */
+static int conkbd_key_pad(int value, int up, int keycode)
 {
-	int v;
+	int editing;
 
 	if (up)
 		return 0;
 
-	switch (key) {
-	case 10:
-		return 43;
-	case 11:
-		return 45;
-	case 12:
-		return 42;
-	case 13:
+	switch (value) {
+	case KVAL(K_PPLUS):
+		return '+';
+	case KVAL(K_PMINUS):
+		return '-';
+	case KVAL(K_PSTAR):
+		return '*';
+	case KVAL(K_PSLASH):
 		return CONKBD_KEY_KP_DIVIDE;
-	case 14:
+	case KVAL(K_PENTER):
 		return CONKBD_KEY_ENTER;
 	}
 
 	if (ioctl(g_conTtyFd, KDGKBLED, &g_conKbdLed) != 0)
 		g_conKbdLed = 0;
 
-	v = (((unsigned char)g_conKbdLed >> 1) ^ 1) & 1;
-	if (g_conLedInit & 1) {
-		v ^= 1;
-		if (v)
+	editing = (g_conKbdLed & LED_NUM) == 0;
+	if (g_shiftState & (1 << KG_SHIFT)) {
+		editing ^= 1;
+		if (editing)
 			goto cursors;
 		goto digits;
 	}
-	if (!v)
+	if (!editing)
 		goto digits;
 
 cursors:
 	{
-		switch (key) {
-		case 0:
+		switch (value) {
+		case KVAL(K_P0):
 			return CONKBD_KEY_INSERT;
-		case 1:
+		case KVAL(K_P1):
 			return CONKBD_KEY_END;
-		case 2:
+		case KVAL(K_P2):
 			return CONKBD_KEY_DOWN;
-		case 3:
+		case KVAL(K_P3):
 			return CONKBD_KEY_PAGE_DOWN;
-		case 4:
+		case KVAL(K_P4):
 			return CONKBD_KEY_LEFT;
-		case 6:
+		case KVAL(K_P6):
 			return CONKBD_KEY_RIGHT;
-		case 7:
+		case KVAL(K_P7):
 			return CONKBD_KEY_HOME;
-		case 8:
+		case KVAL(K_P8):
 			return CONKBD_KEY_UP;
-		case 9:
+		case KVAL(K_P9):
 			return CONKBD_KEY_PAGE_UP;
-		case 16:
-			return 127;
+		case KVAL(K_PDOT):
+			return CONKBD_KEY_DELETE;
 		}
 		return 0;
 	}
 digits:
 	{
-		switch (key) {
-		case 0:
-			return 48;
-		case 1:
-			return 49;
-		case 2:
-			return 50;
-		case 3:
-			return 51;
-		case 4:
-			return 52;
-		case 5:
-			return 53;
-		case 6:
-			return 54;
-		case 7:
-			return 55;
-		case 8:
-			return 56;
-		case 9:
-			return 57;
-		case 16:
+		switch (value) {
+		case KVAL(K_P0):
+			return '0';
+		case KVAL(K_P1):
+			return '1';
+		case KVAL(K_P2):
+			return '2';
+		case KVAL(K_P3):
+			return '3';
+		case KVAL(K_P4):
+			return '4';
+		case KVAL(K_P5):
+			return '5';
+		case KVAL(K_P6):
+			return '6';
+		case KVAL(K_P7):
+			return '7';
+		case KVAL(K_P8):
+			return '8';
+		case KVAL(K_P9):
+			return '9';
+		case KVAL(K_PDOT):
 			return CONKBD_KEY_KP_PERIOD;
 		}
 	}
@@ -419,44 +430,44 @@ static __inline__ int conkbd_getent(unsigned char table, int index)
 	return ke.kb_value;
 }
 
-/* Translates one tty scancode (bit 7 = release) through the kernel keymap
-   chosen by the modifiers in g_conLedInit; the keysym type picks the
-   handler in g_conKeyHandlers. Key 126 toggles the kana lock. *state gets
-   the scancode pressed (0 on release), *mod the modifiers. */
-static int conkbd_translate(int code, unsigned short *state, short *mod)
+/* Translates one byte of the tty (keycode, bit 7 = release) through the keymap chosen by g_shiftState; the
+ * keysym type picks the handler in g_conKeyHandlers. The Kana key toggles the kana lock. *pressed gets the
+ * keycode pressed (0 on release), *mod the shift state. */
+static int conkbd_translate(int code, unsigned short *pressed, short *mod)
 {
 	unsigned short v;
 	unsigned short ret;
-	int key;
+	int keycode;
 	unsigned int type;
 	int val;
 
-	v = conkbd_getent(g_indexToKey[g_conLedInit], code & 0x7f);
+	v = conkbd_getent(g_keymaps[g_shiftState], code & 0x7f);
 	if (!(code >> 7))
-		*state = code & 0x7f;
+		*pressed = code & 0x7f;
 	else
-		*state = 0;
-	key = code & 0x7f;
-	if (key == 126) {
+		*pressed = 0;
+	keycode = code & 0x7f;
+	if (keycode == KEYCODE_KANA) {
 		*mod = 0;
-		if (*state != 0 && !g_kanaLockFix)
+		if (*pressed != 0 && !g_kanaLockFix)
 			g_kanaLock = !g_kanaLock;
 		return 0;
 	}
-	type = v >> 8;
-	val = v & 0xff;
-	if (type == 11) {
-		type = 0;
+	type = KTYP(v);
+	val = KVAL(v);
+	if (type == KT_LETTER) {
+		/* Caps Lock shifts the letters, unless kana input is on */
+		type = KT_LATIN;
 		if (ioctl(g_conTtyFd, KDGKBLED, &g_conKbdLed) != 0)
 			g_conKbdLed = 0;
-		if ((g_conKbdLed & 4) && !g_kanaLock)
-			val = conkbd_getent(g_indexToKey[g_conLedInit ^ 1], key) & 0xff;
+		if ((g_conKbdLed & LED_CAP) && !g_kanaLock)
+			val = KVAL(conkbd_getent(g_keymaps[g_shiftState ^ (1 << KG_SHIFT)], keycode));
 	}
-	if (type < 11)
-		ret = g_conKeyHandlers[type](val, code >> 7, key);
+	if (type < KT_LETTER)
+		ret = g_conKeyHandlers[type](val, code >> 7, keycode);
 	else
 		ret = 0;
-	*mod = g_conLedInit;
+	*mod = g_shiftState;
 	return ret;
 }
 
@@ -467,36 +478,34 @@ static __inline__ int conkbd_readent(struct kbentry *ke, int table, int index)
 	return ioctl(g_conTtyFd, KDGKBENT, ke);
 }
 
-/* Rebuilds the scancode -> key index table from the kernel keymap (KDGKBENT),
-   after binding scancode 112 to keycode 126. An ioctl error other than
-   EINVAL is fatal. */
+/* Binds the Kana key to KEYCODE_KANA and lists the keymaps the kernel has, probing entry 0 of each as
+ * dumpkeys does. An ioctl error other than EINVAL is fatal. */
 void conkbd_mapupdate(void)
 {
 	struct kbkeycode kc;
 	struct kbentry ke;
 	int i;
 
-	kc.scancode = 112;
-	kc.keycode = 126;
+	kc.scancode = SCANCODE_KANA;
+	kc.keycode = KEYCODE_KANA;
 	ioctl(g_conTtyFd, KDSETKEYCODE, &kc);
 
-	g_keySpecCount = 0;
-	g_keyCount = 0;
+	g_keymapAllocCount = 0;
+	g_keymapCount = 0;
 
-	for (i = 0; i < 256; i++) {
-		/* NOTE: bug: reads entry 0 of keymap i, not entry i of the plain keymap */
+	for (i = 0; i < MAX_NR_KEYMAPS; i++) {
 		if (conkbd_readent(&ke, i, 0) != 0) {
 			if (errno != EINVAL)
 				exit(1);
-		} else if (ke.kb_value != CONKBD_NOSUCHMAP) {
-			g_keyToIndex[i] = g_keyCount;
-			g_indexToKey[g_keyCount] = i;
-			g_keyCount++;
-			if (ke.kb_value == CONKBD_SPEC126)
-				g_keySpecCount++;
+		} else if (ke.kb_value != K_NOSUCHMAP) {
+			g_keymapIndex[i] = g_keymapCount;
+			g_keymaps[g_keymapCount] = i;
+			g_keymapCount++;
+			if (ke.kb_value == K_ALLOCATED)
+				g_keymapAllocCount++;
 			continue;
 		}
-		g_keyToIndex[i] = -1;
+		g_keymapIndex[i] = -1;
 	}
 }
 
@@ -514,7 +523,7 @@ int conkbd_init(void)
 		return 0;
 
 	tcdrain(g_conTtyFd);
-	tcflush(g_conTtyFd, 2);
+	tcflush(g_conTtyFd, TCIOFLUSH);
 	g_conOpenFlag = opened;
 	conkbd_mapupdate();
 
@@ -528,43 +537,41 @@ int conkbd_init(void)
 
 	t = g_conOrigTermios;
 	t.c_iflag = 0;
-	t.c_cc[VMIN] = 16;
+	t.c_cc[VMIN] = CONKBD_READ_MAX;
 	t.c_cc[VTIME] = 0;
 	t.c_lflag &= ~(ISIG | ICANON | ECHO);
 	if (tcsetattr(g_conTtyFd, TCSANOW, &t) == -1)
 		return 0;
 
-	g_conLedInit = 0;
+	g_shiftState = 0;
 	g_kanaLockFix = 0;
 	g_kanaLock = 0;
 	if (ioctl(g_conTtyFd, KDGKBLED, &g_conKbdLed) != 0)
 		g_conKbdLed = 0;
-	g_conKbdLed &= 0xfe;
-	if (g_conKanaPending != 0) {
-		g_conKanaPending = 0;
-		g_conKbdLed |= 2;
+	g_conKbdLed &= ~LED_SCR;
+	if (g_conFirstInit != 0) {
+		g_conFirstInit = 0;
+		g_conKbdLed |= LED_NUM;
 	}
 	ioctl(g_conTtyFd, KDSKBLED, g_conKbdLed);
 	tcdrain(g_conTtyFd);
-	tcflush(g_conTtyFd, 2);
+	tcflush(g_conTtyFd, TCIOFLUSH);
 	return 1;
 }
 
-/* Reads up to 16 scancodes from the tty and translates them into the
- * three parallel outputs (code, decoder state, modifiers); returns how many
- * keys were produced. A code 0 with state 0 is a scancode consumed without
- * output. */
-static __inline__ int conkbd_readkeys(unsigned short *out, unsigned short *state, unsigned short *mod)
+/* Reads the keycodes waiting on the tty and translates them into three parallel outputs (code, keycode pressed,
+ * shift state); a release without a code is dropped. Returns how many keys were produced. */
+static __inline__ int conkbd_readkeys(unsigned short *out, unsigned short *pressed, unsigned short *mod)
 {
 	int n;
 	int i;
 	int cnt;
 
 	cnt = 0;
-	n = read(g_conTtyFd, g_conKeyBuf, 16);
+	n = read(g_conTtyFd, g_conKeyBuf, CONKBD_READ_MAX);
 	for (i = 0; i < n; i++) {
-		out[cnt] = conkbd_translate(g_conKeyBuf[i], &state[cnt], &mod[cnt]);
-		if (out[cnt] == 0 && state[cnt] == 0)
+		out[cnt] = conkbd_translate(g_conKeyBuf[i], &pressed[cnt], &mod[cnt]);
+		if (out[cnt] == 0 && pressed[cnt] == 0)
 			continue;
 		cnt++;
 	}
@@ -572,21 +579,21 @@ static __inline__ int conkbd_readkeys(unsigned short *out, unsigned short *state
 }
 
 /* Polls the keyboard: while the IME is shown and the USB keyboard is
-   enabled, a key closes the software keyboard if it is open, otherwise it
-   goes to the front-end processor. */
+ * enabled, a key closes the software keyboard if it is open, otherwise it
+ * goes to the front-end processor. */
 int conkbd_exec(void)
 {
-	unsigned short out[16];
-	unsigned short state[16];
-	unsigned short mod[16];
+	unsigned short out[CONKBD_READ_MAX];
+	unsigned short pressed[CONKBD_READ_MAX];
+	unsigned short mod[CONKBD_READ_MAX];
 	int cnt;
 	int i;
 
 	if (textim_SetUsbkbdStatus(-1) == 0)
-		tcflush(g_conTtyFd, 2);
+		tcflush(g_conTtyFd, TCIOFLUSH);
 	tcdrain(g_conTtyFd);
 
-	cnt = conkbd_readkeys(out, state, mod);
+	cnt = conkbd_readkeys(out, pressed, mod);
 	for (i = 0; i < cnt; i++) {
 		if (textim_SkbCheckShown() != 0 && textim_SetUsbkbdStatus(-1) != 0) {
 			if (skbmain_checkshown() != 0) {
@@ -606,16 +613,16 @@ static int myUsbKeyboard__SetPad(int key);
 static int myUsbKeyboard__SendKey(int code, int mods);
 
 /* Same read and translate loop as conkbd_exec, but every key goes to
-   myUsbKeyboard__SendKey. */
+ * myUsbKeyboard__SendKey. */
 static int myUsbKeyboard__ReadPad(void)
 {
-	unsigned short out[16];
-	unsigned short state[16];
-	unsigned short mod[16];
+	unsigned short out[CONKBD_READ_MAX];
+	unsigned short pressed[CONKBD_READ_MAX];
+	unsigned short mod[CONKBD_READ_MAX];
 	int cnt;
 	int i;
 
-	cnt = conkbd_readkeys(out, state, mod);
+	cnt = conkbd_readkeys(out, pressed, mod);
 	for (i = 0; i < cnt; i++)
 		myUsbKeyboard__SendKey(out[i], mod[i]);
 
@@ -623,7 +630,7 @@ static int myUsbKeyboard__ReadPad(void)
 }
 
 /* Same filter, modifier mask and special key remapping as
-   fepmain_sendkey_from_kbd, but the code goes to the pseudo pad. */
+ * fepmain_sendkey_from_kbd, but the code goes to the pseudo pad. */
 static int myUsbKeyboard__SendKey(int code, int mods)
 {
 	unsigned int i;
@@ -633,15 +640,15 @@ static int myUsbKeyboard__SendKey(int code, int mods)
 	if (code == 0)
 		return 1;
 
-	mask = (mods & 1) << 10;
-	if (mods & 4)
+	mask = (mods & (1 << KG_SHIFT)) ? FEP_KEY_SHIFT : 0;
+	if (mods & (1 << KG_CTRL))
 		mask |= FEP_KEY_CTRL;
-	if (mods & 8)
+	if (mods & (1 << KG_ALT))
 		mask |= FEP_KEY_ALT;
 
 	if (enableChar != 0) {
 		ok = 0;
-		if ((unsigned int)code < 32 || code == 127 || (unsigned int)code > 0xffe0) {
+		if ((unsigned int)code < ' ' || code == CONKBD_KEY_DELETE || (unsigned int)code > CONKBD_KEY_F(1)) {
 			ok = 1;
 		} else {
 			for (i = 0; i < enableChar->count; i++) {
@@ -668,7 +675,7 @@ static int myUsbKeyboard__SendKey(int code, int mods)
 	case CONKBD_KEY_ESCAPE:
 		code = FEP_KEY_ESCAPE;
 		break;
-	case 127:
+	case CONKBD_KEY_DELETE:
 		code = FEP_KEY_DELETE;
 		break;
 	case CONKBD_KEY_F(1):
@@ -711,16 +718,16 @@ static int myUsbKeyboard__SendKey(int code, int mods)
 		code = FEP_KEY_HOME;
 		break;
 	case CONKBD_KEY_END:
-		code = 335;
+		code = 335; /* fepmain_sendkey_from_kbd sends FEP_KEY_END */
 		break;
 	case CONKBD_KEY_INSERT:
 		code = FEP_KEY_INSERT;
 		break;
-	case 0xfff2:
-		code = 352;
+	case CONKBD_KEY_HENKAN:
+		code = FEP_KEY_HENKAN;
 		break;
-	case 0xfff1:
-		code = 363;
+	case CONKBD_KEY_MUHENKAN:
+		code = FEP_KEY_MUHENKAN;
 		break;
 	case CONKBD_KEY_PAGE_UP:
 		code = FEP_KEY_PAGE_UP;
@@ -741,12 +748,12 @@ static int myUsbKeyboard__SendKey(int code, int mods)
 		code = FEP_KEY_DOWN;
 		break;
 	default:
-		if (code > 0xffcf)
+		if (code >= CONKBD_KEY_KP_DIVIDE)
 			return 1;
 		break;
-	case 28:
+	case 28: /* the FS control character */
 		return 1;
-	case 32:
+	case ' ':
 		break;
 	}
 
@@ -802,120 +809,116 @@ void conkbd_shutdown(void)
 	g_conOpenFlag = 0;
 }
 
-/* Reads up to 16 scancodes from the tty and translates them. The decoder
-   is stateful and may consume a scancode without output (incomplete escape
-   sequence): code 0 with state 0. */
-int conkbd_getkey(unsigned short *out, unsigned short *state, short *mod, unsigned int max)
+/* Same as conkbd_readkeys, reading at most max keycodes. */
+int conkbd_getkey(unsigned short *out, unsigned short *pressed, short *mod, unsigned int max)
 {
 	int n;
 	int i;
 	int cnt;
 
-	if (max > 16)
-		max = 16;
+	if (max > CONKBD_READ_MAX)
+		max = CONKBD_READ_MAX;
 	n = read(g_conTtyFd, g_conKeyBuf, max);
 	cnt = 0;
 	for (i = 0; i < n; i++) {
-		out[cnt] = conkbd_translate(g_conKeyBuf[i], &state[cnt], &mod[cnt]);
-		if (out[cnt] == 0 && state[cnt] == 0)
+		out[cnt] = conkbd_translate(g_conKeyBuf[i], &pressed[cnt], &mod[cnt]);
+		if (out[cnt] == 0 && pressed[cnt] == 0)
 			continue;
 		cnt++;
 	}
 	return cnt;
 }
 
-/* Lock keys: cases 7 and 8 toggle the CapsLock and NumLock LEDs,
-   rereading their state from the kernel. */
-static int conkbd_key_led(int key, int up, int mod)
+/* Special keys: Enter, Hankaku/Zenkaku, and Caps Lock and Num Lock, which toggle their LED. */
+static int conkbd_key_spec(int value, int up, int keycode)
 {
 	if (up)
 		return 0;
-	switch (key) {
-	case 1:
+	switch (value) {
+	case KVAL(K_ENTER):
 		return CONKBD_KEY_ENTER;
-	case 0:
-		if (mod == 41)
-			return 0xfff0;
+	case KVAL(K_HOLE):
+		if (keycode == KEYCODE_ZENKAKU)
+			return CONKBD_KEY_ZENKAKU;
 		break;
-	case 7:
+	case KVAL(K_CAPS):
 		if (ioctl(g_conTtyFd, KDGKBLED, &g_conKbdLed) != 0)
 			g_conKbdLed = 0;
-		g_conKbdLed ^= 4;
+		g_conKbdLed ^= LED_CAP;
 		ioctl(g_conTtyFd, KDSKBLED, g_conKbdLed);
 		break;
-	case 8:
+	case KVAL(K_NUM):
 		if (ioctl(g_conTtyFd, KDGKBLED, &g_conKbdLed) != 0)
 			g_conKbdLed = 0;
-		g_conKbdLed ^= 2;
+		g_conKbdLed ^= LED_NUM;
 		ioctl(g_conTtyFd, KDSKBLED, g_conKbdLed);
 		break;
-	case 12:  /* redundant as written */
+	case KVAL(K_BOOT): /* redundant as written */
 		return 0;
 	}
 	return 0;
 }
 
 /* Handlers that ignore the key. */
-static int conkbd_key_dead(int key, int up, int mod)
+static int conkbd_key_dead(int value, int up, int keycode)
 {
 	return 0;
 }
 
-static int conkbd_key_cons(int key, int up, int mod)
+static int conkbd_key_cons(int value, int up, int keycode)
 {
 	return 0;
 }
 
-/* The four cursor keys (KT_CUR). */
-static int conkbd_key_fnrow(int key, int up, int mod)
+static int conkbd_key_cur(int value, int up, int keycode)
 {
 	if (up)
 		return 0;
-	switch (key) {
-	case 0:
+	switch (value) {
+	case KVAL(K_DOWN):
 		return CONKBD_KEY_DOWN;
-	case 1:
+	case KVAL(K_LEFT):
 		return CONKBD_KEY_LEFT;
-	case 2:
+	case KVAL(K_RIGHT):
 		return CONKBD_KEY_RIGHT;
-	case 3:
+	case KVAL(K_UP):
 		return CONKBD_KEY_UP;
 	}
 	return 0;
 }
 
-/* Sets or clears bit `key` of g_conLedInit. */
-static int conkbd_key_setbit(int key, int up, int mod)
+/* Modifiers: value is the KG_* bit of g_shiftState. */
+static int conkbd_key_shift(int value, int up, int keycode)
 {
 	if (up)
-		g_conLedInit &= ~(1 << key);
+		g_shiftState &= ~(1 << value);
 	else
-		g_conLedInit |= (1 << key);
+		g_shiftState |= (1 << value);
 	return 0;
 }
 
-/* Space bar (96) with modifier 41. */
-static int conkbd_key_space(int key, int up, int mod)
+/* Meta keys: only Alt + Hankaku/Zenkaku gives a code. */
+static int conkbd_key_meta(int value, int up, int keycode)
 {
 	if (up)
 		return 0;
-	if (key == 96 && mod == 41)
-		return 0xfff0;
+	if (value == '`' && keycode == KEYCODE_ZENKAKU)
+		return CONKBD_KEY_ZENKAKU;
 	return 0;
 }
 
 /* Handlers that ignore the key. */
-static int conkbd_key_ascii(int key, int up, int mod)
+static int conkbd_key_ascii(int value, int up, int keycode)
 {
 	return 0;
 }
 
-static int conkbd_key_lock(int key, int up, int mod)
+static int conkbd_key_lock(int value, int up, int keycode)
 {
 	return 0;
 }
 
-static int conkbd_key_letter(int key, int up, int mod)
+static int conkbd_key_letter(int value, int up, int keycode)
 {
 	return 0;
 }
@@ -935,7 +938,7 @@ void myUsbKeyboard_Clear(void)
 }
 
 /* Selects the keyboard bindings of the pad, a table laid out as g_padKeys (the modules pass the gBindKeytable*
-   tables of jobinit2.cpp). */
+ * tables of jobinit2.cpp). */
 void myUsbKeyboard_Init(void *bindings)
 {
 	myUsbKeyboard_bindings = (unsigned short *)bindings;
@@ -944,8 +947,7 @@ void myUsbKeyboard_Init(void *bindings)
 void myUsbKeyboard_Terminate(void)
 {}
 
-/* Sets the pad bits of the buttons whose keycode list in
-   *myUsbKeyboard_bindings contains key. */
+/* Sets the pad bits of the buttons whose list in myUsbKeyboard_bindings contains key. */
 static int myUsbKeyboard__SetPad(int key)
 {
 	unsigned int i;
@@ -959,7 +961,7 @@ static int myUsbKeyboard__SetPad(int key)
 	if (!key)
 		return 1;
 
-	for (i = 0, j = 0, p = myUsbKeyboard_bindings; i < 16; i = n) {
+	for (i = 0, j = 0, p = myUsbKeyboard_bindings; i < TEXTIM_PAD_BUTTONS; i = n) {
 		n = i + 1;
 		b = g_padBit + i;
 		m = myUsbKeyboard_LastPseudoPadData;
@@ -968,7 +970,7 @@ static int myUsbKeyboard__SetPad(int key)
 			j++;
 			if (c == key) {
 				m |= *b;
-				break; /* NOTE: bug: leaves j inside the list, so the following buttons read shifted lists */
+				break; /* NOTE: bug: unless key ends its list, the next buttons read shifted lists */
 			}
 		}
 		myUsbKeyboard_LastPseudoPadData = m;
