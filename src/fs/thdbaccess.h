@@ -30,6 +30,14 @@ enum {
 	THDB_CMD_TRABORT   /* roll the transaction back */
 };
 
+/* Result of the last command (thDBAccess::m_resultStatus), numbered as libpq's ExecStatusType. */
+enum thDBResult {
+	THDB_EMPTY_QUERY,     /* no command run yet */
+	THDB_COMMAND_OK,      /* the command returned no rows */
+	THDB_TUPLES_OK,       /* the command returned rows */
+	THDB_FATAL_ERROR = 7  /* the command failed */
+};
+
 class thDBAccess : public thPosixThread {
 public:
 	thDBAccess(void *userData, bool (*completionCb)(void *, void *));
@@ -43,7 +51,7 @@ public:
 	/* 0x30 */ list<_command_info> m_commandList;
 
 	/* 0x34 */ int m_connectionStatus;
-	/* 0x38 */ int m_resultStatus;
+	/* 0x38 */ thDBResult m_resultStatus;
 	/* 0x3C */ int m_success;
 	/* 0x40 */ int m_busy;
 	/* 0x44 */ char *m_dbName;  /* allocated by dbOpen */

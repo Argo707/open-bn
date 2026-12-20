@@ -53,7 +53,7 @@ link, the build checks every symbol the module imports against `build/bn.elf` an
 warns and skips the check when `bn` has not been built yet).
 
 Each module carries its own copy of the libgcc members it uses (exception handling, RTTI,
-`operator delete`): they are built from `src/modules/libgcc/` and `ref/gcc-2.95.2/` with the flags of
+`operator new` and `operator delete`, `__pure_virtual`): they are built from `src/modules/libgcc/` and `ref/gcc-2.95.2/` with the flags of
 gcc's libgcc build. A new module gets its sources in `src/modules/<name>/` and its `units.txt`,
 which lists those shared members too.
 
@@ -93,9 +93,10 @@ wget -O top.so.new http://<pc>:8000/modules/top.so && chmod 700 top.so.new && mv
 ```
 
 `top.so` is loaded by the Top Menu (`/opt0/bn/script/top.xml`) at every boot, `photo.so`,
-`moviedata.so` and `netconf.so` by the pages whose scripts call their natives
-(`src/bnx/include/photo.inc`, `moviedata.inc`, `netconf.inc`: the photo pages, the movie pages, the
-downloads and the network settings).
+`moviedata.so`, `netconf.so` and `download.so` by the pages whose scripts call their natives (declared
+in `src/bnx/include/photo.inc` and `netconf.inc`, and by the scripts themselves for `moviedata` and
+`download`: `src/bnx/movie/*.sma`, `src/bnx/system/download.sma`): the photo pages, the movie pages,
+the downloads and the network settings.
 
 The scripts go next to the encrypted modules, in `/opt0/bn/script/`, and run where a page names
 them: `<SCRIPT src="../parts/album_item.amx" ...>` (`docs/scripts.md`). The page XMLs come with

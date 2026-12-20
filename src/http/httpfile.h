@@ -77,7 +77,7 @@ struct sceHttpFileRequestArg {
 	/* 0x48 */ int body;  /* sceHTTPResponse.body */
 	/* 0x4C */ int length;  /* low word of the response length */
 	/* 0x50 */ int mode;  /* 2 = cache only */
-	/* 0x54 */ int pad_54;
+	/* 0x54 */ int user_data;  /* free for the caller, which gets arg back in progress_cb */
 	/* 0x58 */ sceHttpFileRequestArg *next;  /* watch-list link */
 	/* 0x5C */ pthread_t thread;  /* requesting thread, signalled on timeout */
 	/* 0x60 */ int start_tick;  /* tick of the last progress */

@@ -54,7 +54,7 @@ void thDBAccess::init()
 	m_commandList.clear();
 	m_connectionStatus = 1;
 	m_dbName = 0;
-	m_resultStatus = 0;
+	m_resultStatus = THDB_EMPTY_QUERY;
 	m_db = 0;
 	m_rc = 0;
 	m_clearOnNextRow = 1;
@@ -201,7 +201,7 @@ int thDBAccess::dbExec()
 	m_rc = sqlite_exec(m_db, sql, sqlite_callback, this, &m_errMsg);
 	if (m_rc != 0) {
 		m_clearOnNextRow = 0;
-		m_resultStatus = 7;
+		m_resultStatus = THDB_FATAL_ERROR;
 		sqlite_close(m_db);
 		m_db = 0;
 		return 0;
@@ -227,9 +227,9 @@ int thDBAccess::dbExec()
 	}
 
 	if (m_clearOnNextRow)
-		m_resultStatus = 1;
+		m_resultStatus = THDB_COMMAND_OK;
 	else
-		m_resultStatus = 2;
+		m_resultStatus = THDB_TUPLES_OK;
 	m_clearOnNextRow = 0;
 	gettimeofday(&endTime, 0);
 	return 1;
@@ -239,7 +239,7 @@ int thDBAccess::dbExec()
 static volatile unsigned short s_photoDbModCount = 0;
 static volatile unsigned short s_movieDbModCount = 0;
 
-/* Transactions. On failure the error is logged, m_resultStatus becomes 7 and
+/* Transactions. On failure the error is logged, m_resultStatus becomes THDB_FATAL_ERROR and
    the database is closed. The gettimeofday results are never read. */
 int thDBAccess::dbTrBegin()
 {
@@ -254,12 +254,12 @@ int thDBAccess::dbTrBegin()
 	m_rc = sqlite_exec(m_db, "begin;", sqlite_callback, this, &m_errMsg);
 	if (m_rc != 0) {
 		cout << "Could not begin Transaction: " << m_errMsg << endl;
-		m_resultStatus = 7;
+		m_resultStatus = THDB_FATAL_ERROR;
 		sqlite_close(m_db);
 		m_db = 0;
 		return 0;
 	}
-	m_resultStatus = 1;
+	m_resultStatus = THDB_COMMAND_OK;
 	struct timeval endTime;
 	gettimeofday(&endTime, 0);
 	return 1;
@@ -278,12 +278,12 @@ int thDBAccess::dbTrEnd()
 	m_rc = sqlite_exec(m_db, "end", sqlite_callback, this, &m_errMsg);
 	if (m_rc != 0) {
 		cout << "Could not finish Transaction: " << m_errMsg << endl;
-		m_resultStatus = 7;
+		m_resultStatus = THDB_FATAL_ERROR;
 		sqlite_close(m_db);
 		m_db = 0;
 		return 0;
 	}
-	m_resultStatus = 1;
+	m_resultStatus = THDB_COMMAND_OK;
 	struct timeval endTime;
 	gettimeofday(&endTime, 0);
 	return 1;
@@ -302,12 +302,12 @@ int thDBAccess::dbTrAbort()
 	m_rc = sqlite_exec(m_db, "abort", sqlite_callback, this, &m_errMsg);
 	if (m_rc != 0) {
 		cout << "Could not abort Transaction: " << m_errMsg << endl;
-		m_resultStatus = 7;
+		m_resultStatus = THDB_FATAL_ERROR;
 		sqlite_close(m_db);
 		m_db = 0;
 		return 0;
 	}
-	m_resultStatus = 1;
+	m_resultStatus = THDB_COMMAND_OK;
 	struct timeval endTime;
 	gettimeofday(&endTime, 0);
 	return 1;
