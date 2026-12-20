@@ -90,7 +90,7 @@ memory).
 
 ## 5. Identifiers
 
-`bn` exports every global in its `.dynsym`, and the modules of `bn/modules/` (`top.so`, `photo.so`, `moviedata.so` and `netconf.so` are in
+`bn` exports every global in its `.dynsym`, and the modules of `bn/modules/` (`top.so`, `photo.so`, `moviedata.so`, `netconf.so` and `download.so` are in
 `src/modules/`, the others are not in this repository) resolve their imports against it (`make build` checks those of the modules
 it builds): a name in the original's `.dynsym` (`mipsEEel-linux-nm -D orig/bn-jpn.elf`) is not renamed, and the signature of such a function or the layout of such a class does not change. Everything else
 (parameters, locals, fields, file-scope `static`s, macros, typedefs) can be renamed. A name declared in a header is

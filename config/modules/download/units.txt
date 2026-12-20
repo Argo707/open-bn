@@ -1,0 +1,17 @@
+# Compilation units of the module download.so (/opt0/bn/modules/download.so: the natives that download
+# a movie or a photo and install it in an album), in link order. Same format as config/units.txt:
+#   <source> | <cflags> | <asflags>
+# The module's own code is in src/modules/download/; the libgcc members linked into it are shared by
+# the modules (src/modules/libgcc/, ref/gcc-2.95.2/), with the flags of gcc's libgcc build: those of
+# top.so, plus L_pure of libgcc2.c, L_op_new of cp/new1.cc and cp/new.cc.
+src/modules/download/download.cpp | -Iref/small-fmt6 -DSN_TARGET_PS2 -fno-exceptions -DNDEBUG
+src/modules/download/download_local.cpp | -fno-exceptions -DNDEBUG
+src/modules/libgcc/libgcc_pure.c | -Iref/gcc-2.95.2 -g -G 0 -g1 -DIN_LIBGCC2 -D__GCC_FLOAT_NOT_NEEDED | -g -g1
+src/modules/libgcc/rt_opdel.cc | -G 0 -DIN_LIBGCC2 -D__GCC_FLOAT_NOT_NEEDED -g | -g2
+src/modules/libgcc/rt_opnew.cc | -G 0 -DIN_LIBGCC2 -D__GCC_FLOAT_NOT_NEEDED -g | -g2
+ref/gcc-2.95.2/cp/tinfo.cc | -G 0 -DIN_LIBGCC2 -D__GCC_FLOAT_NOT_NEEDED -g | -g2
+src/modules/libgcc/libgcc_eh.c | -Iref/gcc-2.95.2 -g -G 0 -g1 -DHAVE_GTHR_DEFAULT -DIN_LIBGCC2 -D__GCC_FLOAT_NOT_NEEDED -fexceptions | -g -g1
+ref/gcc-2.95.2/cp/exception.cc | -Iref/gcc-2.95.2 -G 0 -DIN_LIBGCC2 -D__GCC_FLOAT_NOT_NEEDED -g -fexceptions | -g2
+ref/gcc-2.95.2/frame.c | -Iref/gcc-2.95.2 -g -G 0 -g1 -DHAVE_GTHR_DEFAULT -DIN_LIBGCC2 -D__GCC_FLOAT_NOT_NEEDED | -g -g1
+ref/gcc-2.95.2/cp/new.cc | -G 0 -DIN_LIBGCC2 -D__GCC_FLOAT_NOT_NEEDED -g | -g2
+ref/gcc-2.95.2/cp/tinfo2.cc | -G 0 -DIN_LIBGCC2 -D__GCC_FLOAT_NOT_NEEDED -g | -g2

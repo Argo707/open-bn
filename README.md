@@ -20,7 +20,8 @@ no compiler produced are extracted from it at build time.
   native PS2 program. It loads further modules from `bn/modules/` (music,
   movies, photos, mail, ...); the ones in this repository are built with it
   (`top.so`, the Top Menu, `photo.so`, the photo pages, `moviedata.so`, the titles and
-  thumbnails of the movies, and `netconf.so`, the network settings, so far).
+  thumbnails of the movies, `netconf.so`, the network settings, and `download.so`, the
+  downloads of movies and photos, so far).
 - Compiler: Sony gcc 2.95.2 (`mipsEEel-linux`, 2.95.2-3a); assembler and linker:
   Sony binutils 2.9EE. Both are rebuilt from the PS2 Linux Kit sources.
 - Linked libraries (SSLeay, SQLite, zlib, libpng, libjpeg, libtiff, libmng,

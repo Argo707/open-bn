@@ -60,9 +60,9 @@ const UNIT_MB = 1;
 native downloadStart(const url[], const title[], const album[]);
 /*
  * Returns SYNC_RUNNING while the download runs, SYNC_FINISHED once it has finished and SYNC_ERROR on an error
- * (downloadGetError); space_ok is 0 when the hard disk has no room for the file and 256 MB more.
+ * (downloadGetError); space is 0 when the hard disk has no room for the file and 256 MB more.
  */
-native downloadSync(&phase, &received, &total, &space_ok);
+native downloadSync(&phase, &received, &size, &space);
 native downloadGetError();
 /* Suspends the download, or resumes it with suspend 0. */
 native downloadSuspend(suspend);
