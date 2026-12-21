@@ -7,7 +7,7 @@ Makefile target shown.
 ## Build (`make build`, `make compare`; docs/building.md)
 
 - **`build.py`** [container] `make build`: assets, compilation of every unit (incremental), link and
-  strip into `build/bn.elf` and the modules, compilation of the scripts into `build/script/` and
+  strip into `build/bn.elf`, the modules and the programs, compilation of the scripts into `build/script/` and
   `build/script.tar.gz`.
   - `python3 tools/build.py [-jN] [--compile-only] [--no-assets] [TARGET ...]`
 - **`compare.py`** [container] `make compare REF=<commit>`: compiles the tree of another commit and lists the

@@ -5,9 +5,9 @@ Usage: python3 tools/compare.py REF   (in the container, after `make compare` ex
        build/compare/<REF>/ with git archive)
 
 Compiles the current tree (tools/build.py --compile-only, incremental) and the tree of REF
-(objects in build/compare/<REF>/build/), then compares the two objects of every unit of bn and of
-the modules section by section, debug information aside. Prints the units whose object changed,
-with the sections that differ, and the units added or removed. A unit you did not mean to touch in the list is a
+(objects in build/compare/<REF>/build/), then compares the two objects of every unit of bn, of
+the modules and of the programs section by section, debug information aside. Prints the units
+whose object changed, with the sections that differ, and the units added or removed. A unit you did not mean to touch in the list is a
 regression to look at: a header, a define or a flag changed more than you thought.
 
 Both trees are compiled by the tools/build.py of this checkout, with its toolchain and the assets
@@ -22,7 +22,7 @@ import sys
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(ROOT, 'tools'))
-from build import Target, targets, unit_dir  # noqa: E402
+from build import targets, unit_dir  # noqa: E402
 
 # debug information: it records the directory of the build
 IGNORE = {'.mdebug', '.rel.mdebug'}
@@ -60,10 +60,11 @@ def main():
     print(f'{ref}:', flush=True)
     if subprocess.run(build + ['--no-assets'], cwd=tree).returncode:
         sys.exit(f'error: {ref} does not build')
-    # the targets of both trees: a module only one of them has is all added or all removed
-    names = dict.fromkeys([t.name for t in targets()] + [t.name for t in targets(root=tree)])
+    # the targets of both trees: a module or a program only one of them has is all added or all removed
+    both = {t.name: t for t in targets(root=tree)}
+    both.update({t.name: t for t in targets()})
     total, changed, added, removed = 0, [], [], []
-    for t in (Target(n) for n in names):
+    for t in both.values():
         label = '' if t.is_bn else f'{t.name}: '
         cur, old = units(t.units), units(f'{tree}/{t.units}')
         total += len(cur)

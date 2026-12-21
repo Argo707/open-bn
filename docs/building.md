@@ -5,8 +5,9 @@
 under `build/` and `assets/`, both gitignored.
 
 It builds `bn`, its modules, the shared objects `bn` loads from `/opt0/bn/modules/` (every directory
-`config/modules/<name>/` with a `units.txt` is one), and the scripts of the pages. `make build
-T=<target>` builds only `bn`, one module or the scripts (`script`); `T="bn top"` for several.
+`config/modules/<name>/` with a `units.txt` is one), the other executables of PSBBN (every directory
+`config/programs/<name>/` with a `units.txt`: `pfsd` so far), and the scripts of the pages. `make build
+T=<target>` builds only `bn`, one module, one program or the scripts (`script`); `T="bn top"` for several.
 
 ## Steps of `tools/build.py`
 
@@ -57,6 +58,19 @@ Each module carries its own copy of the libgcc members it uses (exception handli
 gcc's libgcc build. A new module gets its sources in `src/modules/<name>/` and its `units.txt`,
 which lists those shared members too.
 
+## Programs
+
+A program is built like `bn` from `config/programs/<name>/units.txt`, without assets: its objects go
+into `build/programs/<name>/obj/`, and ld links them as a dynamic executable, between the kit's
+`crt1.o`/`crti.o`/`crtbegin.o` and `crtend.o`/`crtn.o`, with libgcc and the libraries of
+`config/programs/<name>/libs.txt` (`-l` options), into `build/programs/<name>/<name>`.
+
+`pfsd` (`src/programs/pfsd/`) is the PFS daemon: started at every boot, it gives `bn` access to the APA
+partitions and PFS file systems of the hard disk, through a socket. The root of the folder (`daemon.c`,
+the socket server, and `disk.c`, sector access) uses the Linux headers; `iop/` is the IOP environment
+the drivers expect, implemented on Linux; `hdd/` and `pfs/` are the drivers. `protocol.h` is the wire
+format, shared with the client in `bn` (`src/lib/scepfsd.c`).
+
 ## Adding a unit
 
 A new `.c`/`.cpp` gets a row in `config/units.txt` (`source | cflags | asflags`), at the place in
@@ -96,7 +110,8 @@ wget -O top.so.new http://<pc>:8000/modules/top.so && chmod 700 top.so.new && mv
 `moviedata.so`, `netconf.so` and `download.so` by the pages whose scripts call their natives (declared
 in `src/bnx/include/photo.inc` and `netconf.inc`, and by the scripts themselves for `moviedata` and
 `download`: `src/bnx/movie/*.sma`, `src/bnx/system/download.sma`): the photo pages, the movie pages,
-the downloads and the network settings.
+the downloads and the network settings. `pfsd` replaces `/opt0/bn/pfsd/pfsd` the same way
+(`http://<pc>:8000/programs/pfsd/pfsd`, `chmod 755`) and runs from the next boot.
 
 The scripts go next to the encrypted modules, in `/opt0/bn/script/`, and run where a page names
 them: `<SCRIPT src="../parts/album_item.amx" ...>` (`docs/scripts.md`). The page XMLs come with

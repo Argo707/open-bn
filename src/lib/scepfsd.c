@@ -8,11 +8,15 @@
 #include <stdlib.h>
 #include <string.h>
 #include <stdarg.h>
+#include <stddef.h>
 #include <unistd.h>
 #include <sys/sem.h>
 #include <sys/shm.h>
 #include <sys/socket.h>
+#include <sys/un.h>
+#include <errno.h>
 #include "scepfsd.h"
+#include "programs/pfsd/protocol.h"
 
 static int fsd_lock(void);
 static int fsd_unlock(void);
@@ -31,13 +35,6 @@ static void *g_fsdShmBuf;   /* shared buffer (shmat) */
 static int g_fsdSock;       /* socket to the daemon */
 static int g_fsdMaxChunk;   /* largest block moved through the shared buffer */
 
-/* Message header sent to the daemon: only cmd is written, the first word
- * keeps whatever malloc left there. */
-struct fsd_msg {
-	int pad0;
-	int cmd;
-};
-
 /* 288-byte address buffer; only its 110-byte sockaddr_un part is cleared. */
 struct fsd_sockaddr_un {
 	short sun_family;
@@ -53,15 +50,6 @@ typedef struct {
 	unsigned char b[sizeof(iox_dirent_t)];
 } fsd_dirent_bytes;
 
-/* Argument block of the extended Ioctl2 subcommand 0x6832. */
-struct fsd_ioctl2_ext {
-	int unk_00;
-	int unk_04;
-	int count;   /* buffer size in 512-byte units */
-	int unk_0C;
-	void *ptr;   /* in/out buffer, also receives the reply */
-};
-
 static int fsd_connect(void)
 {
 	struct fsd_sockaddr_un sa;
@@ -71,16 +59,16 @@ static int fsd_connect(void)
 		perror("socket");
 		return -1;
 	}
-	memset(&sa, 0, 110);
-	sa.sun_family = 1;
+	memset(&sa, 0, sizeof(struct sockaddr_un));
+	sa.sun_family = AF_UNIX;
 	if (bind(g_fsdSock, (struct sockaddr *)&sa, 2) < 0) {
 		perror("bind");
 		return -1;
 	}
-	memset(&sa, 0, 110);
-	sa.sun_family = 1;
-	memcpy(sa.sun_path, "/tmp/pfsd", 10);
-	if (connect(g_fsdSock, (struct sockaddr *)&sa, 12) < 0) {
+	memset(&sa, 0, sizeof(struct sockaddr_un));
+	sa.sun_family = AF_UNIX;
+	memcpy(sa.sun_path, FSD_SOCKET, sizeof(FSD_SOCKET));
+	if (connect(g_fsdSock, (struct sockaddr *)&sa, sizeof(sa.sun_family) + sizeof(FSD_SOCKET)) < 0) {
 		perror("connect");
 		return -1;
 	}
@@ -91,7 +79,7 @@ static int fsd_shm_size(void)
 {
 	struct shmid_ds ds;
 
-	shmctl(g_fsdShmId, 2, &ds);
+	shmctl(g_fsdShmId, IPC_STAT, &ds);
 	return ds.shm_segsz;
 }
 
@@ -101,12 +89,12 @@ static int fsd_init_conn(void)
 		printf("Can't connect to pfsd.\n");
 		return -1;
 	}
-	g_fsdSemId = semget(0x7c724e1d, 1, 0);
+	g_fsdSemId = semget(FSD_KEY, 1, 0);
 	if (g_fsdSemId < 0) {
 		perror("semget");
 		return -2;
 	}
-	g_fsdShmId = shmget(0x7c724e1d, 0, 0);
+	g_fsdShmId = shmget(FSD_KEY, 0, 0);
 	if (g_fsdShmId < 0) {
 		perror("shmget");
 		return -3;
@@ -137,7 +125,7 @@ static int fsd_lock(void)
 
 	sb.sem_num = 0;
 	sb.sem_op = -1;
-	sb.sem_flg = 4096;
+	sb.sem_flg = SEM_UNDO;
 	if (semop(g_fsdSemId, &sb, 1) < 0)
 		perror("semop require lock");
 }
@@ -148,19 +136,20 @@ static int fsd_unlock(void)
 
 	sb.sem_num = 0;
 	sb.sem_op = 1;
-	sb.sem_flg = 4096;
+	sb.sem_flg = SEM_UNDO;
 	if (semop(g_fsdSemId, &sb, 1) < 0)
 		perror("semop release lock");
 }
 
 static int fsd_sendcmd(int cmd, void *arg, int argsize)
 {
-	struct fsd_msg *m;
-	int len = argsize + 8;
+	Request *m;
+	int len = offsetof(Request, args) + argsize;
 
-	m = (struct fsd_msg *)malloc(len);
-	m->cmd = cmd;
-	memcpy((char *)m + 8, arg, argsize);
+	/* the reserved word keeps whatever malloc left there */
+	m = (Request *)malloc(len);
+	m->command = cmd;
+	memcpy(&m->args, arg, argsize);
 	if (write(g_fsdSock, m, len) < 0)
 		perror("Send msg failed.\n");
 	free(m);
@@ -170,7 +159,7 @@ static int fsd_reply(void)
 {
 	int r;
 
-	if (read(g_fsdSock, &r, 4) <= 0)
+	if (read(g_fsdSock, &r, sizeof(r)) <= 0)
 		perror("Receive msg failed.\n");
 	return r;
 }
@@ -179,7 +168,7 @@ static long fsd_reply_seek(void)
 {
 	long r;
 
-	if (read(g_fsdSock, &r, 4) <= 0)
+	if (read(g_fsdSock, &r, sizeof(r)) <= 0)
 		perror("Receive msg failed.\n");
 	return r;
 }
@@ -188,7 +177,7 @@ static long long fsd_reply_seek64(void)
 {
 	long long r;
 
-	if (read(g_fsdSock, &r, 8) <= 0)
+	if (read(g_fsdSock, &r, sizeof(r)) <= 0)
 		perror("Receive msg failed.\n");
 	return r;
 }
@@ -207,11 +196,7 @@ int scepfsdOpen(const char *path, int flags, ...)
 {
 	va_list ap;
 	int mode;
-	struct {
-		char path[1024];
-		int flags;
-		int mode;
-	} req;
+	OpenRequest req;
 	int r;
 
 	va_start(ap, flags);
@@ -222,7 +207,7 @@ int scepfsdOpen(const char *path, int flags, ...)
 	req.flags = flags;
 	req.mode = mode;
 	fsd_lock();
-	fsd_sendcmd(0, &req, sizeof(req));
+	fsd_sendcmd(FSD_OPEN, &req, sizeof(req));
 	r = fsd_reply();
 	fsd_unlock();
 	return r;
@@ -230,15 +215,13 @@ int scepfsdOpen(const char *path, int flags, ...)
 
 long scepfsdLseek(int fd0, long offset0, int whence0)
 {
-	struct {
-		int fd, offset, whence;
-	} req;
+	SeekRequest req;
 	long r;
 	req.fd = fd0;
 	req.offset = offset0;
 	req.whence = whence0;
 	fsd_lock();
-	fsd_sendcmd(1, &req, sizeof(req));
+	fsd_sendcmd(FSD_LSEEK, &req, sizeof(req));
 	r = fsd_reply_seek();
 	fsd_unlock();
 	return r;
@@ -246,17 +229,13 @@ long scepfsdLseek(int fd0, long offset0, int whence0)
 
 long long scepfsdLseek64(int fd0, long long offset0, int whence0)
 {
-	struct {
-		int fd;
-		long long offset;
-		int whence;
-	} req;
+	Seek64Request req;
 	long long r;
 	req.fd = fd0;
 	req.offset = offset0;
 	req.whence = whence0;
 	fsd_lock();
-	fsd_sendcmd(2, &req, sizeof(req));
+	fsd_sendcmd(FSD_LSEEK64, &req, sizeof(req));
 	r = fsd_reply_seek64();
 	fsd_unlock();
 	return r;
@@ -268,11 +247,7 @@ int scepfsdRead(int fd, void *buf0, unsigned int size0)
 	unsigned int size = size0;
 	int total = 0;
 	int n;
-	struct {
-		int fd;
-		void *buf;
-		unsigned int size;
-	} req;
+	IoRequest req;
 
 	if (g_fsdMaxChunk < size) {
 		do {
@@ -291,7 +266,7 @@ int scepfsdRead(int fd, void *buf0, unsigned int size0)
 	req.buf = buf;
 	req.size = size;
 	fsd_lock();
-	fsd_sendcmd(3, &req, sizeof(req));
+	fsd_sendcmd(FSD_READ, &req, sizeof(req));
 	n = fsd_reply();
 	if (buf)
 		memcpy(buf, g_fsdShmBuf, size);
@@ -305,11 +280,7 @@ int scepfsdWrite(int fd, const void *buf0, unsigned int size0)
 	unsigned int size = size0;
 	int total = 0;
 	int n;
-	struct {
-		int fd;
-		const void *buf;
-		unsigned int size;
-	} req;
+	IoRequest req;
 
 	if (g_fsdMaxChunk < size) {
 		do {
@@ -325,12 +296,12 @@ int scepfsdWrite(int fd, const void *buf0, unsigned int size0)
 	}
 
 	req.fd = fd;
-	req.buf = buf;
+	req.buf = (void *)buf;
 	req.size = size;
 	fsd_lock();
 	if (buf)
 		memcpy(g_fsdShmBuf, buf, size);
-	fsd_sendcmd(4, &req, sizeof(req));
+	fsd_sendcmd(FSD_WRITE, &req, sizeof(req));
 	n = fsd_reply();
 	fsd_unlock();
 	return n < 0 ? n : total + n;
@@ -341,7 +312,7 @@ int scepfsdClose(int fd0)
 	int fd = fd0;
 	int r;
 	fsd_lock();
-	fsd_sendcmd(5, &fd, sizeof(fd));
+	fsd_sendcmd(FSD_CLOSE, &fd, sizeof(fd));
 	r = fsd_reply();
 	fsd_unlock();
 	return r;
@@ -349,11 +320,11 @@ int scepfsdClose(int fd0)
 
 int scepfsdDopen(const char *path)
 {
-	char buf[1024];
+	Path buf;
 	int r;
 	strcpy(buf, path);
 	fsd_lock();
-	fsd_sendcmd(6, buf, sizeof(buf));
+	fsd_sendcmd(FSD_DOPEN, buf, sizeof(buf));
 	r = fsd_reply();
 	fsd_unlock();
 	return r;
@@ -362,15 +333,12 @@ int scepfsdDopen(const char *path)
 int scepfsdDread(int fd0, void *dirent)
 {
 	int fd = fd0;
-	struct {
-		int fd;
-		void *dirent;
-	} req;
+	DreadRequest req;
 	int r;
 	req.fd = fd;
 	req.dirent = dirent;
 	fsd_lock();
-	fsd_sendcmd(7, &req, sizeof(req));
+	fsd_sendcmd(FSD_DREAD, &req, sizeof(req));
 	r = fsd_reply();
 	*(fsd_dirent_bytes *)dirent = *(fsd_dirent_bytes *)g_fsdShmBuf;
 	fsd_unlock();
@@ -382,7 +350,7 @@ int scepfsdDclose(int fd0)
 	int fd = fd0;
 	int r;
 	fsd_lock();
-	fsd_sendcmd(8, &fd, sizeof(fd));
+	fsd_sendcmd(FSD_DCLOSE, &fd, sizeof(fd));
 	r = fsd_reply();
 	fsd_unlock();
 	return r;
@@ -392,19 +360,15 @@ int scepfsdChstat(const char *path, void *stat0, unsigned int statmask0)
 {
 	void *stat = stat0;
 	unsigned int statmask = statmask0;
-	struct {
-		char path[1024];
-		void *stat;
-		unsigned int statmask;
-	} req;
+	StatRequest req;
 	int r;
 	strcpy(req.path, path);
 	req.stat = stat;
-	req.statmask = statmask;
+	req.mask = statmask;
 	fsd_lock();
 	if (stat)
 		*(fsd_stat_bytes *)g_fsdShmBuf = *(fsd_stat_bytes *)stat;
-	fsd_sendcmd(9, &req, sizeof(req));
+	fsd_sendcmd(FSD_CHSTAT, &req, sizeof(req));
 	r = fsd_reply();
 	fsd_unlock();
 	return r;
@@ -414,14 +378,14 @@ int scepfsdGetstat(const char *path, void *stat0)
 {
 	void *stat = stat0;
 	struct {
-		char path[1024];
+		Path path;
 		void *stat;
-	} req;
+	} req; /* a StatRequest without the mask */
 	int r;
 	strcpy(req.path, path);
 	req.stat = stat;
 	fsd_lock();
-	fsd_sendcmd(10, &req, sizeof(req));
+	fsd_sendcmd(FSD_GETSTAT, &req, sizeof(req));
 	r = fsd_reply();
 	if (stat)
 		*(fsd_stat_bytes *)stat = *(fsd_stat_bytes *)g_fsdShmBuf;
@@ -432,15 +396,12 @@ int scepfsdGetstat(const char *path, void *stat0)
 int scepfsdMkdir(const char *path, int mode0)
 {
 	int mode = mode0;
-	struct {
-		char path[1024];
-		int mode;
-	} req;
+	MkdirRequest req;
 	int r;
 	strcpy(req.path, path);
 	req.mode = mode;
 	fsd_lock();
-	fsd_sendcmd(11, &req, sizeof(req));
+	fsd_sendcmd(FSD_MKDIR, &req, sizeof(req));
 	r = fsd_reply();
 	fsd_unlock();
 	return r;
@@ -448,11 +409,11 @@ int scepfsdMkdir(const char *path, int mode0)
 
 int scepfsdRmdir(const char *path)
 {
-	char buf[1024];
+	Path buf;
 	int r;
 	strcpy(buf, path);
 	fsd_lock();
-	fsd_sendcmd(12, buf, sizeof(buf));
+	fsd_sendcmd(FSD_RMDIR, buf, sizeof(buf));
 	r = fsd_reply();
 	fsd_unlock();
 	return r;
@@ -460,11 +421,11 @@ int scepfsdRmdir(const char *path)
 
 int scepfsdChdir(const char *path)
 {
-	char buf[1024];
+	Path buf;
 	int r;
 	strcpy(buf, path);
 	fsd_lock();
-	fsd_sendcmd(13, buf, sizeof(buf));
+	fsd_sendcmd(FSD_CHDIR, buf, sizeof(buf));
 	r = fsd_reply();
 	fsd_unlock();
 	return r;
@@ -472,11 +433,11 @@ int scepfsdChdir(const char *path)
 
 int scepfsdRemove(const char *path)
 {
-	char buf[1024];
+	Path buf;
 	int r;
 	strcpy(buf, path);
 	fsd_lock();
-	fsd_sendcmd(14, buf, sizeof(buf));
+	fsd_sendcmd(FSD_REMOVE, buf, sizeof(buf));
 	r = fsd_reply();
 	fsd_unlock();
 	return r;
@@ -484,15 +445,12 @@ int scepfsdRemove(const char *path)
 
 int scepfsdRename(const char *oldpath, const char *newpath)
 {
-	struct {
-		char oldpath[1024];
-		char newpath[1024];
-	} req;
+	LinkRequest req;
 	int r;
-	strcpy(req.oldpath, oldpath);
-	strcpy(req.newpath, newpath);
+	strcpy(req.from, oldpath);
+	strcpy(req.to, newpath);
 	fsd_lock();
-	fsd_sendcmd(15, &req, sizeof(req));
+	fsd_sendcmd(FSD_RENAME, &req, sizeof(req));
 	r = fsd_reply();
 	fsd_unlock();
 	return r;
@@ -500,15 +458,13 @@ int scepfsdRename(const char *oldpath, const char *newpath)
 
 int scepfsdIoctl(int fd0, int cmd0, int arg0)
 {
-	struct {
-		int fd, cmd, arg;
-	} req;
+	IoctlRequest req;
 	int r;
 	req.fd = fd0;
 	req.cmd = cmd0;
 	req.arg = arg0;
 	fsd_lock();
-	fsd_sendcmd(16, &req, sizeof(req));
+	fsd_sendcmd(FSD_IOCTL, &req, sizeof(req));
 	r = fsd_reply();
 	fsd_unlock();
 	return r;
@@ -520,16 +476,10 @@ int scepfsdIoctl2(int fd, int subcmd, void *arg0, int arglen0, void *buf, int bu
 	void *arg = arg0;
 	int r;
 
-	if (subcmd != 0x6832) {
-		struct {
-			int fd, subcmd;
-			void *arg;
-			int arglen;
-			void *buf;
-			int buflen;
-		} req;
+	if (subcmd != HIOCXFER) {
+		Ioctl2Request req;
 		req.fd = fd;
-		req.subcmd = subcmd;
+		req.cmd = subcmd;
 		req.arg = arg;
 		req.arglen = arglen;
 		req.buf = buf;
@@ -537,38 +487,35 @@ int scepfsdIoctl2(int fd, int subcmd, void *arg0, int arglen0, void *buf, int bu
 		fsd_lock();
 		if (arg && arglen)
 			memcpy(g_fsdShmBuf, arg, arglen);
-		fsd_sendcmd(17, &req, sizeof(req));
+		fsd_sendcmd(FSD_IOCTL2, &req, sizeof(req));
 		r = fsd_reply();
 		if (buf && buflen)
 			memcpy(buf, g_fsdShmBuf, buflen);
 		fsd_unlock();
 		return r;
 	} else {
-		struct fsd_ioctl2_ext *p = (struct fsd_ioctl2_ext *)arg;
-		int count = p->count;
-		void *ptr = p->ptr;
-		int size = count << 9;
-		struct {
-			int fd;
-			struct fsd_ioctl2_ext ext;
-		} req2;
+		struct hdd_xfer *p = (struct hdd_xfer *)arg;
+		int sectors = p->size;
+		void *ptr = p->buf;
+		int bytes = sectors * APA_SECTOR_SIZE;
+		XferRequest req2;
 		int t;
 
-		if (ptr == 0 || 0x20000 < size)
-			return -22;
+		if (ptr == 0 || FSD_SHM_SIZE < bytes)
+			return -EINVAL;
 
 		req2.fd = fd;
-		req2.ext.unk_00 = p->unk_00;
-		req2.ext.unk_04 = p->unk_04;
-		req2.ext.count = count;
-		req2.ext.unk_0C = p->unk_0C;
-		req2.ext.ptr = ptr;
+		req2.transfer.sub = p->sub;
+		req2.transfer.sector = p->sector;
+		req2.transfer.size = sectors;
+		req2.transfer.mode = p->mode;
+		req2.transfer.buf = ptr;
 
 		fsd_lock();
-		memcpy(g_fsdShmBuf, ptr, size);
-		fsd_sendcmd(28, &req2, sizeof(req2));
+		memcpy(g_fsdShmBuf, ptr, bytes);
+		fsd_sendcmd(FSD_XFER, &req2, sizeof(req2));
 		t = fsd_reply();
-		memcpy(ptr, g_fsdShmBuf, size);
+		memcpy(ptr, g_fsdShmBuf, bytes);
 		r = t;
 		fsd_unlock();
 		return r;
@@ -577,15 +524,12 @@ int scepfsdIoctl2(int fd, int subcmd, void *arg0, int arglen0, void *buf, int bu
 
 int scepfsdSymlink(const char *target, const char *linkpath)
 {
-	struct {
-		char target[1024];
-		char linkpath[1024];
-	} req;
+	LinkRequest req;
 	int r;
-	strcpy(req.target, target);
-	strcpy(req.linkpath, linkpath);
+	strcpy(req.from, target);
+	strcpy(req.to, linkpath);
 	fsd_lock();
-	fsd_sendcmd(18, &req, sizeof(req));
+	fsd_sendcmd(FSD_SYMLINK, &req, sizeof(req));
 	r = fsd_reply();
 	fsd_unlock();
 	return r;
@@ -595,17 +539,13 @@ int scepfsdReadlink(const char *path, char *buf0, int bufsize0)
 {
 	char *buf = buf0;
 	int bufsize = bufsize0;
-	struct {
-		char path[1024];
-		char *unused;
-		int bufsize;
-	} req;
+	ReadlinkRequest req;
 	int r;
 	strcpy(req.path, path);
-	strcpy(req.unused, buf);
-	req.bufsize = bufsize;
+	strcpy(req.buf, buf); /* NOTE: bug: meant req.buf = buf: writes through an uninitialized pointer */
+	req.size = bufsize;
 	fsd_lock();
-	fsd_sendcmd(19, &req, sizeof(req));
+	fsd_sendcmd(FSD_READLINK, &req, sizeof(req));
 	r = fsd_reply();
 	if (buf) {
 		if (bufsize)
@@ -618,15 +558,12 @@ int scepfsdReadlink(const char *path, char *buf0, int bufsize0)
 int scepfsdSync(const char *path, int flag0)
 {
 	int flag = flag0;
-	struct {
-		char path[1024];
-		int flag;
-	} req;
+	SyncRequest req;
 	int r;
 	strcpy(req.path, path);
 	req.flag = flag;
 	fsd_lock();
-	fsd_sendcmd(20, &req, sizeof(req));
+	fsd_sendcmd(FSD_SYNC, &req, sizeof(req));
 	r = fsd_reply();
 	fsd_unlock();
 	return r;
@@ -636,60 +573,49 @@ int scepfsdFormat(const char *dev, const char *blockdev, void *arg0, unsigned in
 {
 	void *arg = arg0;
 	unsigned int arglen = arglen0;
-	struct {
-		char dev[1024];
-		char blockdev[1024];
-		void *arg;
-		unsigned int arglen;
-	} req;
+	FormatRequest req;
 	int r;
 	strcpy(req.dev, dev);
 	strcpy(req.blockdev, blockdev);
 	req.arg = arg;
-	req.arglen = arglen;
+	req.len = arglen;
 	fsd_lock();
 	if (arg && arglen)
 		memcpy(g_fsdShmBuf, arg, arglen);
-	fsd_sendcmd(21, &req, sizeof(req));
+	fsd_sendcmd(FSD_FORMAT, &req, sizeof(req));
 	r = fsd_reply();
 	fsd_unlock();
 	return r;
 }
 
-int scepfsdMount(const char *dev, const char *mp, int flags0, void *data0, unsigned int datalen0)
+int scepfsdMount(const char *fs, const char *partition, int flags0, void *data0, unsigned int datalen0)
 {
 	int flags = flags0;
 	void *data = data0;
 	unsigned int datalen = datalen0;
-	struct {
-		char dev[1024];
-		char mp[1024];
-		int flags;
-		void *data;
-		unsigned int datalen;
-	} req;
+	MountRequest req;
 	int r;
-	strcpy(req.dev, dev);
-	strcpy(req.mp, mp);
+	strcpy(req.fs, fs);
+	strcpy(req.partition, partition);
 	req.flags = flags;
 	req.data = data;
-	req.datalen = datalen;
+	req.len = datalen;
 	fsd_lock();
 	if (data && datalen)
 		memcpy(g_fsdShmBuf, data, datalen);
-	fsd_sendcmd(22, &req, sizeof(req));
+	fsd_sendcmd(FSD_MOUNT, &req, sizeof(req));
 	r = fsd_reply();
 	fsd_unlock();
 	return r;
 }
 
-int scepfsdUmount(const char *mp)
+int scepfsdUmount(const char *fs)
 {
-	char buf[1024];
+	Path buf;
 	int r;
-	strcpy(buf, mp);
+	strcpy(buf, fs);
 	fsd_lock();
-	fsd_sendcmd(23, buf, sizeof(buf));
+	fsd_sendcmd(FSD_UMOUNT, buf, sizeof(buf));
 	r = fsd_reply();
 	fsd_unlock();
 	return r;
@@ -702,25 +628,18 @@ int scepfsdDevctl(const char *name, int cmd0, void *args0, unsigned int arglen0,
 	unsigned int arglen = arglen0;
 	void *buf = buf0;
 	unsigned int buflen = buflen0;
-	struct {
-		char path[1024];
-		int cmd;
-		void *args;
-		unsigned int arglen;
-		void *buf;
-		unsigned int buflen;
-	} req;
+	DevctlRequest req;
 	int r;
 	strcpy(req.path, name);
 	req.cmd = cmd;
-	req.args = args;
+	req.arg = args;
 	req.arglen = arglen;
 	req.buf = buf;
 	req.buflen = buflen;
 	fsd_lock();
 	if (args && arglen)
 		memcpy(g_fsdShmBuf, args, arglen);
-	fsd_sendcmd(24, &req, sizeof(req));
+	fsd_sendcmd(FSD_DEVCTL, &req, sizeof(req));
 	r = fsd_reply();
 	if (buf && buflen)
 		memcpy(buf, g_fsdShmBuf, buflen);
@@ -733,7 +652,7 @@ int scepfsdSetReadAhead(int val0)
 	int val = val0;
 	int r;
 	fsd_lock();
-	fsd_sendcmd(25, &val, sizeof(val));
+	fsd_sendcmd(FSD_SET_READ_AHEAD, &val, sizeof(val));
 	r = fsd_reply();
 	fsd_unlock();
 	return r;
@@ -743,20 +662,20 @@ int scepfsdGetReadAhead(void)
 {
 	int r;
 	fsd_lock();
-	fsd_sendcmd(26, 0, 0);
+	fsd_sendcmd(FSD_GET_READ_AHEAD, 0, 0);
 	r = fsd_reply();
 	fsd_unlock();
 	return r;
 }
 
-int scepfsdGetMountPoint(const char *name, char *buf0)
+int scepfsdGetMountPoint(const char *partition, char *buf0)
 {
 	char *buf = buf0;
-	char req[1024];
+	Path req;
 	int r;
-	strcpy(req, name);
+	strcpy(req, partition);
 	fsd_lock();
-	fsd_sendcmd(27, req, sizeof(req));
+	fsd_sendcmd(FSD_GET_MOUNT_POINT, req, sizeof(req));
 	r = fsd_reply();
 	if (buf)
 		strcpy(buf, g_fsdShmBuf);
