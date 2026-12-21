@@ -1,12 +1,14 @@
 #!/usr/bin/env python3
-"""Build bn and its modules: from the sources to build/bn.elf and build/modules/<name>.so.
+"""Build bn, its modules and the programs: from the sources to build/bn.elf, build/modules/<name>.so
+and build/programs/<name>/<name>.
 
 Usage: python3 tools/build.py [-jN] [--compile-only] [--no-assets] [TARGET ...]
        (in the open-bn-env container, from the repository root: `make build [T=<target>]`)
 
 The targets are bn, the modules it loads with dlopen from /opt0/bn/modules/ (every directory
-config/modules/<name>/ with a units.txt is one) and script, the scripts of the pages. Without
-TARGET all of them are built.
+config/modules/<name>/ with a units.txt is one), the other executables of PSBBN (every directory
+config/programs/<name>/ with a units.txt) and script, the scripts of the pages. Without TARGET all
+of them are built.
 
 1. Assets: every row of config/assets.txt is cut from orig/bn-jpn.elf into assets/<file>, as the
    body of a C initializer that a source #includes. They are never committed.
@@ -22,6 +24,9 @@ go into build/modules/<name>/obj/, and ld -shared links them with the crt files,
 (the undefined symbols of a module are resolved by bn and the libraries it has loaded), into
 build/modules/<name>.so; every symbol it imports must be defined by build/bn.elf or one of those
 libraries, as bn's dlopen requires.
+A program is built the same way from config/programs/<name>/units.txt: its objects go into
+build/programs/<name>/obj/, and ld links them as bn, with the libraries of
+config/programs/<name>/libs.txt, into build/programs/<name>/<name>.
 
 4. Scripts: every src/bnx/<path>.sma is compiled by the Small compiler (docs/scripts.md) into
    build/script/<path>.amx, a plain AMX program that bn loads without decrypting it when a page
@@ -54,6 +59,8 @@ LIBS = 'build/libs'
 ELF = 'build/bn.elf'
 MODULES = 'config/modules'                              # config/modules/<name>/units.txt
 MODULES_OUT = 'build/modules'
+PROGRAMS = 'config/programs'                            # config/programs/<name>/units.txt, libs.txt
+PROGRAMS_OUT = 'build/programs'
 SCRIPT_SRC = 'src/bnx'                                  # src/bnx/<path>.sma
 SCRIPT_WORK = 'build/bnx'                               # the compiler runs in build/bnx/<path>/
 SCRIPT_OUT = 'build/script'                             # build/script/<path>.amx
@@ -123,28 +130,35 @@ def rows(path):
 
 
 class Target:
-    """bn or a module: its units file and the directory of its objects."""
+    """bn, a module or a program (kind): its units file and the directory of its objects."""
 
-    def __init__(self, name):
-        self.name = name
-        self.is_bn = name == 'bn'
-        self.units = UNITS if self.is_bn else f'{MODULES}/{name}/units.txt'
-        self.obj = OBJ if self.is_bn else f'{MODULES_OUT}/{name}/obj'
+    def __init__(self, name, kind):
+        self.name, self.kind = name, kind
+        self.is_bn = kind == 'bn'
+        conf, out = {'bn': ('config', 'build'), 'module': (f'{MODULES}/{name}', f'{MODULES_OUT}/{name}'),
+                     'program': (f'{PROGRAMS}/{name}', f'{PROGRAMS_OUT}/{name}')}[kind]
+        self.units = UNITS if self.is_bn else f'{conf}/units.txt'
+        self.obj = OBJ if self.is_bn else f'{out}/obj'
+
+
+def listed(root, d):
+    """The directories of root/d with a units.txt, in name order."""
+    p = os.path.join(root, d)
+    return sorted(x for x in os.listdir(p) if os.path.exists(f'{p}/{x}/units.txt')) if os.path.isdir(p) else []
 
 
 def targets(names=(), root='.'):
-    """The targets named (all of them if none): bn first, then the modules in name order. root: the
-    tree whose config/modules/ is listed (tools/compare.py)."""
-    m = os.path.join(root, MODULES)
-    mods = sorted(d for d in os.listdir(m) if os.path.exists(f'{m}/{d}/units.txt')) if os.path.isdir(m) else []
-    for reserved in ('bn', 'script'):
-        if reserved in mods:
-            fail(f'{m}/{reserved}/: a module cannot be named {reserved}')
-    known = ['bn'] + mods
-    bad = [n for n in names if n not in known + ['script']]
+    """The targets named (all of them if none): bn first, then the modules and the programs in name
+    order. root: the tree whose config/modules/ and config/programs/ are listed (tools/compare.py)."""
+    mods, progs = listed(root, MODULES), listed(root, PROGRAMS)
+    for n in mods + progs:
+        if n in ('bn', 'script') or (n in mods and n in progs):
+            fail(f'a module or a program cannot be named {n}')
+    known = [Target('bn', 'bn')] + [Target(n, 'module') for n in mods] + [Target(n, 'program') for n in progs]
+    bad = [n for n in names if n not in [t.name for t in known] + ['script']]
     if bad:
-        fail(f'unknown target {", ".join(bad)} (targets: {", ".join(known + ["script"])})')
-    return [Target(n) for n in known if not names or n in names]
+        fail(f'unknown target {", ".join(bad)} (targets: {", ".join([t.name for t in known] + ["script"])})')
+    return [t for t in known if not names or t.name in names]
 
 
 def read_units(path=UNITS):
@@ -310,6 +324,33 @@ def link_module(name, units, obj):
     return so
 
 
+def link_program(name, units, obj):
+    """build/programs/<name>/<name>: the link line of `gcc` for a dynamic executable, with the
+    libraries of config/programs/<name>/libs.txt."""
+    d = f'{PROGRAMS_OUT}/{name}'
+    out, unstripped = f'{d}/{name}', f'{d}/{name}.unstripped'
+    conf = f'{PROGRAMS}/{name}/libs.txt'
+    if not os.path.exists(conf):
+        fail(f'{conf} missing')
+    libs()
+    objs = CRT_HEAD + [unit_dir(u[0], obj) + '/out.o' for u in units]
+    lib_l = ' '.join(f for line in rows(conf) for f in line[0].split())
+    for p in (unstripped, out):
+        if os.path.exists(p):
+            os.remove(p)
+    r = run(f'{LD} -m elf32lsmip -dynamic-linker /lib/ld.so.1 -o {unstripped} -Map {d}/{name}.map '
+            f'{" ".join(objs)} -L{LIBS} -rpath-link {LIBS} {lib_l} {GCCLIB}/libgcc.a {" ".join(CRT_TAIL)}')
+    if r.returncode:
+        fail(f'link of {name} failed\n{r.stderr}')
+    for l in r.stderr.splitlines():
+        print(f'warning: ld: {l}', file=sys.stderr)
+    r = run(f'{STRIP} -o {out} {unstripped}')
+    if r.returncode:
+        fail(f'strip: {r.stderr.strip()}')
+    os.chmod(out, 0o755)
+    return out
+
+
 def scripts():
     """The sources of the scripts, src/bnx/<path>.sma, as <path>."""
     out = []
@@ -455,8 +496,10 @@ def main():
         if t.is_bn:
             link(units)
             print(f'linked     {ELF}')
-        else:
+        elif t.kind == 'module':
             print(f'linked     {link_module(t.name, units, t.obj)}')
+        else:
+            print(f'linked     {link_program(t.name, units, t.obj)}')
     if want_scripts:
         errs = build_scripts(jobs)
         if errs:

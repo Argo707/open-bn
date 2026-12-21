@@ -1,0 +1,2 @@
+# The libraries of the link of pfsd, after its units (tools/build.py): the -l options of build/libs/.
+-lpthread -lc

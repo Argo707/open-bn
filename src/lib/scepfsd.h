@@ -88,12 +88,12 @@ int scepfsdSymlink(const char *target, const char *linkpath);
 int scepfsdReadlink(const char *path, char *buf, int bufsize);
 int scepfsdSync(const char *path, int flag);
 int scepfsdFormat(const char *dev, const char *blockdev, void *arg, unsigned int arglen);
-int scepfsdMount(const char *dev, const char *mp, int flags, void *data, unsigned int datalen);
-int scepfsdUmount(const char *mp);
+int scepfsdMount(const char *fs, const char *partition, int flags, void *data, unsigned int datalen);
+int scepfsdUmount(const char *fs);
 int scepfsdDevctl(const char *name, int cmd, void *args, unsigned int arglen, void *buf, unsigned int buflen);
 int scepfsdSetReadAhead(int val);
 int scepfsdGetReadAhead(void);
-int scepfsdGetMountPoint(const char *name, char *buf);
+int scepfsdGetMountPoint(const char *partition, char *buf);
 
 /* The PFS interface: weak aliases of the scepfsd* functions. */
 int scepfsInit(void);
@@ -120,12 +120,12 @@ int scepfsSymlink(const char *target, const char *linkpath);
 int scepfsReadlink(const char *path, char *buf, int bufsize);
 int scepfsSync(const char *path, int flag);
 int scepfsFormat(const char *dev, const char *blockdev, void *arg, unsigned int arglen);
-int scepfsMount(const char *dev, const char *mp, int flags, void *data, unsigned int datalen);
-int scepfsUmount(const char *mp);
+int scepfsMount(const char *fs, const char *partition, int flags, void *data, unsigned int datalen);
+int scepfsUmount(const char *fs);
 int scepfsDevctl(const char *name, int cmd, void *args, unsigned int arglen, void *buf, unsigned int buflen);
 int scepfsSetReadAhead(int val);
 int scepfsGetReadAhead(void);
-int scepfsGetMountPoint(const char *name, char *buf);
+int scepfsGetMountPoint(const char *partition, char *buf);
 
 #ifdef __cplusplus
 }

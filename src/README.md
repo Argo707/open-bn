@@ -37,7 +37,8 @@ decoding) run as worker threads built on `thread/`.
 | `audio/` | sound driver, sound library, MIDI input |
 | `chloe/`, `cfd/`, `rcom/` | Sony crypto and security libraries |
 | `lib/` | statically linked runtime pieces: libgcc and glibc fragments, allocators, character set conversion, PFS client |
-| `modules/` | the modules `bn` loads at run time (`modules/<name>/`, one shared object each), and in `modules/libgcc/` the libgcc members linked into them |
+| `modules/` | the modules `bn` loads at run time (`modules/<name>/`, one shared object each), and in `modules/libgcc/` the libgcc members linked into them and into the programs |
+| `programs/` | the other executables of PSBBN (`programs/<name>/`: `pfsd`), see `../docs/building.md` |
 
 `chloe/` is the code that leaves Linux and restarts the console as a native PS2
 (reached only from `bn_do_reboot()` in `app/bnexec.cpp`, before `/sbin/reboot`): it
@@ -55,6 +56,9 @@ order, with its compiler flags.
 The build adds `-Isrc`. A header in the same folder is included by name
 (`#include "gm_packet.h"`); a header in another folder by its path from `src/`
 (`#include "gfx/vec.h"`). Each header sits next to the `.cpp` that implements it.
+The program `programs/pfsd/` is the exception: its units have folders of the program on the include
+path and include those headers by name. `lib/scepfsd.c` includes the `protocol.h` of `pfsd` by path, and
+`protocol.h` includes `hdd/hddio.h` by path.
 `#pragma implementation "x.h"` always names the header without its folder,
 otherwise g++ 2.95 does not pair it with the header's `#pragma interface`.
 
