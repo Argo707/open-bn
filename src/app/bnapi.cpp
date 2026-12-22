@@ -41,9 +41,9 @@ void BNAPI::BeginFullScreen()
 void BNAPI::EndFullScreen()
 {}
 
-void BNAPI::BeginFrame()
+int BNAPI::BeginFrame()
 {
-	fwPkSyncV();
+	return fwPkSyncV();
 }
 
 void BNAPI::EndFrame()

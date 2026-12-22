@@ -90,7 +90,7 @@ memory).
 
 ## 5. Identifiers
 
-`bn` exports every global in its `.dynsym`, and the modules of `bn/modules/` (`top.so`, `photo.so`, `moviedata.so`, `netconf.so`, `download.so` and `ispconf.so` are in
+`bn` exports every global in its `.dynsym`, and the modules of `bn/modules/` (`top.so`, `photo.so`, `moviedata.so`, `movie.so`, `netconf.so`, `download.so` and `ispconf.so` are in
 `src/modules/`, the others are not in this repository) resolve their imports against it (`make build` checks those of the modules
 it builds): a name in the original's `.dynsym` (`mipsEEel-linux-nm -D orig/bn-jpn.elf`) is not renamed, and the signature of such a function or the layout of such a class does not change. Everything else
 (parameters, locals, fields, file-scope `static`s, macros, typedefs) can be renamed. A name declared in a header is
@@ -126,8 +126,9 @@ Rules:
 - Never a comma after an asset `#include` inside an initializer (the `.inc` file supplies the comma).
 - The comment of a table that includes an asset goes above the declaration, not after `= {` on the same line: there
   clang-format is not idempotent (it breaks the line on every pass: `audio/sound.c`, `dnas/dnas2prot_5.c`).
-- The only other `clang-format off/on` regions allowed: the `asm` block of `gfx/bt2ipu.cpp` (its instruction
-  strings would be realigned) and the K&R definition of `ssl_rcv` (clang-format misparses it).
+- The only other `clang-format off/on` regions allowed: the `asm` block of `gfx/bt2ipu.cpp` and the `asm` macros of
+  `libmpeg/header.c` and `libmpeg/motion.h` in `modules/movie/` (their instruction strings would be realigned), and the
+  K&R definition of `ssl_rcv` (clang-format misparses it).
 
 ## 8. The scripts (`src/bnx/`)
 

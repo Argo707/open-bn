@@ -90,7 +90,8 @@ void *DMemAlloc(unsigned int size)
 	fd = open("/dev/ps2mem", O_RDWR);
 	if (fd < 0) {
 		printf("Error A\n", fd);
-		return 0; /* NOTE: bug: g_dmem_mutex stays locked */
+		pthread_mutex_unlock(&g_dmem_mutex);
+		return 0;
 	}
 	printf("ps2mem fd %d\n", fd);
 	fcntl(fd, F_SETFD, FD_CLOEXEC);
@@ -100,6 +101,11 @@ void *DMemAlloc(unsigned int size)
 	i = 0;
 	printf("real_size 0x%08x byte\n", real_size);
 	mem = mmap(0, real_size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+	if (mem == MAP_FAILED) {
+		close(fd);
+		pthread_mutex_unlock(&g_dmem_mutex);
+		return 0;
+	}
 	memset(mem, 0, real_size);
 	printf("MMAP: 0x%8.8x\n", mem);
 	t = (unsigned int)mem - 1;
