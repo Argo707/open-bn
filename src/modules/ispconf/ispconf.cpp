@@ -64,7 +64,6 @@ static unsigned char encrypted_auth_data[65856] = {
 };
 
 static const char *_system_url = "/opt0/bn/sysconf/BNUPDATE"; /* the file of the system update server (SYSTEM) */
-static const char *_channel_path = "pfs:__contents/bn.resource/"; /* unused, but part of the layout */
 static const char *_text_html = "text/html"; /* the content type of an error page */
 static const char *_ispch_path = "/opt0/bn/sysconf/ispch";
 static const char *_script_keys_path = "/opt0/bn/sysconf/SCRIPT_KEYS";
@@ -79,15 +78,28 @@ static DNAS_SLOT dnas;
 
 /* The thread of the module, which runs one operation (cmd_func) at a time. */
 static pthread_t cmd_tid;
+static int cmd_started;        /* cmd_tid is a thread, to join at the end */
 static sem_t cmd_sem;          /* posted for each operation */
 static int (*cmd_func)(void *); /* the operation that runs, 0 when idle */
 static int cmd_alive;          /* the thread loops while it is set */
+static volatile int cmd_dead;  /* the thread did not start or stopped at its start: no operation runs */
 static int cmd_rslt;           /* the result of the last operation */
 static void *cmd_arg;          /* the argument of cmd_func */
 static int cmd_abort;          /* set by ispConfCancel: the DNAS download is aborted */
 static HttpFile *http_file;         /* the HTTP request that runs, 0 when none */
 static volatile int cmd_total; /* the steps of ispConfInstall */
 static volatile int cmd_done;  /* the steps done so far */
+
+/*
+ * The thread cannot run operations: refuses the next ones. An operation accepted before is left in cmd_func, where
+ * ispConfSync and ispConfCancel ignore it.
+ */
+static void *_thread_failed()
+{
+	cmd_rslt = -1;
+	cmd_dead = 1;
+	return NULL;
+}
 
 /*
  * The thread of the module: switches to root, runs the operations of _send_command until Exit, then restores the user
@@ -102,7 +114,7 @@ static void *_thread_main(void *)
 	if (ret == 0)
 		ret = setresuid(0, 0, 0);
 	if (ret < 0)
-		return NULL;
+		return _thread_failed();
 	nice(15);
 	while (cmd_alive) {
 		sem_wait(&cmd_sem);
@@ -187,17 +199,14 @@ static int _write_list(const char *path, vector<string> &list)
 	ret = -1;
 	fd = BBopenCPP(path, O_WRONLY | O_CREAT | O_TRUNC, 0664);
 	if (fd >= 0) {
-		string str;
-		if (BBwriteCPP(fd, str.c_str(), str.length()) == str.length()) { /* redundant as written */
-			for (it = list.begin();; it++) {
-				if (it == list.end()) {
-					ret = 0;
-					break;
-				}
-				str = *it + "\r\n";
-				if (BBwriteCPP(fd, str.c_str(), str.length()) != str.length())
-					break;
+		for (it = list.begin();; it++) {
+			if (it == list.end()) {
+				ret = 0;
+				break;
 			}
+			string str = *it + "\r\n";
+			if (BBwriteCPP(fd, str.c_str(), str.length()) != str.length())
+				break;
 		}
 		BBcloseCPP(fd);
 	}
@@ -278,11 +287,14 @@ static int _parse_main(char *buf, const char **tbl, int (**func)(const char *), 
 	return 0;
 }
 
-/* COUNT=: allocates the slots, cleared. */
+/* COUNT=: allocates the slots, cleared; returns -1 if there are none. */
 static int _func_dnas_count(const char *value)
 {
 	int ret;
 
+	if (atoi(value) <= 0)
+		return -1;
+	free(dnas.slot);
 	dnas.count = atoi(value);
 	dnas.pos = 0;
 	dnas.slot = (int *)malloc(dnas.count * sizeof(int));
@@ -427,8 +439,6 @@ static int __get_error(const void *body, int len)
 			return ISPCONF_ERR_SERVER_80;
 		case -82:
 			return ISPCONF_ERR_SERVER_82;
-		case -83: /* redundant as written */
-			break;
 		}
 	}
 	return ISPCONF_ERR_SERVER;
@@ -467,7 +477,7 @@ retry:
 		status = ret = http_file->Request(url, 0, 0, &arg);
 		if (ret == 200) {
 			if (strncmp(ctype, _text_html, strlen(_text_html)) != 0) {
-				buf = (char *)malloc(arg.length);
+				buf = (char *)malloc(arg.length + 1);
 				if (buf != NULL) {
 					memcpy(buf, (void *)arg.body, arg.length);
 					ret = Script__Abort(arg.length, buf, &size);
@@ -688,7 +698,21 @@ static int _download_isp(int count, int *slot)
 	return ret;
 }
 
-/* Reads the slot file path into dnas: its contents, decoded with Script__Abort, are parsed by _parse_dnas. */
+/* Forgets the settings of the last installation, which would mix with those of the next one. */
+static void _reset()
+{
+	isp.id = isp.user = isp.password = isp.url = "";
+	config_icon = "";
+	isp_values.clear();
+	script_keys.clear();
+	server_ids.clear();
+	memset(&dnas, 0, sizeof(dnas));
+}
+
+/*
+ * Reads the slot file path into dnas: its contents, decoded with Script__Abort, are parsed by _parse_dnas. Returns 0
+ * with at least one slot, or a negative error with none.
+ */
 static int _read_dnas_slot(const char *path)
 {
 	struct stat st;
@@ -696,10 +720,9 @@ static int _read_dnas_slot(const char *path)
 	int fd, ret, size;
 
 	if ((ret = BBlstatCPP(path, &st)) >= 0) {
-		buf = (char *)malloc(st.st_size);
+		buf = (char *)malloc(st.st_size + 1);
 		if (buf != NULL) {
-			/* NOTE: bug: if the file cannot be opened, the result is 0 */
-			if ((fd = BBopenCPP(path, O_RDONLY)) >= 0) {
+			if ((ret = fd = BBopenCPP(path, O_RDONLY)) >= 0) {
 				if ((ret = BBreadCPP(fd, buf, st.st_size)) >= 0) {
 					if ((ret = Script__Abort(ret, buf, &size)) >= 0) {
 						buf[size] = '\0';
@@ -709,6 +732,12 @@ static int _read_dnas_slot(const char *path)
 				BBcloseCPP(fd);
 			}
 			free(buf);
+			if (ret >= 0 && dnas.slot == NULL)
+				ret = -1;
+			if (ret < 0) {
+				free(dnas.slot);
+				dnas.slot = NULL;
+			}
 		} else {
 			ret = SCE_HTTP_ERR_NOMEM;
 		}
@@ -733,10 +762,13 @@ static int _remove_file(const char *path)
 	return ret;
 }
 
-/* Starts func(arg) on the thread of the module; returns -1 while another operation runs. */
+/*
+ * Starts func(arg) on the thread of the module; returns -1 while another operation runs, or when the thread cannot run
+ * operations (ispConfSync then gives -1).
+ */
 static int _send_command(int (*func)(void *), void *arg)
 {
-	if (cmd_func != 0)
+	if (cmd_func != 0 || cmd_dead != 0)
 		return -1;
 	cmd_func = func;
 	cmd_arg = arg;
@@ -751,15 +783,20 @@ extern "C" void Init()
 	NaviMenu::Enable(false);
 	sem_init(&cmd_sem, 0, 0);
 	cmd_alive = 1;
+	cmd_func = 0;
+	cmd_dead = 0;
 	http_file = NULL;
-	pthread_create(&cmd_tid, NULL, _thread_main, NULL);
+	cmd_started = pthread_create(&cmd_tid, NULL, _thread_main, NULL) == 0;
+	if (!cmd_started)
+		_thread_failed();
 }
 
 extern "C" void Exit()
 {
 	cmd_alive = 0;
 	sem_post(&cmd_sem);
-	pthread_join(cmd_tid, NULL);
+	if (cmd_started)
+		pthread_join(cmd_tid, NULL);
 }
 
 /* ispConfInit() */
@@ -783,6 +820,7 @@ static int _ispConfInstall_async(void *arg)
 	const char *path = (const char *)arg;
 	int ret;
 
+	_reset();
 	if ((ret = _read_dnas_slot(path)) < 0)
 		return ret;
 	if ((ret = _remove_file(_system_url)) < 0) {
@@ -818,10 +856,15 @@ static cell AMX_NATIVE_CALL _ispConfInstall(AMX *amx, cell *params)
 {
 	static char name[256];
 	cell *cstr;
+	int len;
 
+	if (cmd_func != 0) /* name is in use */
+		return -1;
 	if (amx_GetAddr(amx, params[1], &cstr) != AMX_ERR_NONE)
 		return -1;
-	amx_GetString(name, cstr); /* NOTE: bug: no limit, a path of 256 characters or more overflows the buffer */
+	if (amx_StrLen(cstr, &len) != AMX_ERR_NONE || len >= (int)sizeof(name))
+		return -1;
+	amx_GetString(name, cstr);
 	cmd_done = 0;
 	return _send_command(_ispConfInstall_async, name);
 }
@@ -830,7 +873,7 @@ static cell AMX_NATIVE_CALL _ispConfInstall(AMX *amx, cell *params)
 static cell AMX_NATIVE_CALL _ispConfSync(AMX *amx, cell *params)
 {
 	cell *progress;
-	int busy = cmd_func != 0;
+	int busy = cmd_func != 0 && cmd_dead == 0;
 
 	if (amx_GetAddr(amx, params[1], &progress) != AMX_ERR_NONE)
 		return busy;
@@ -845,7 +888,7 @@ static cell AMX_NATIVE_CALL _ispConfSync(AMX *amx, cell *params)
 /* ispConfCancel(): aborts the DNAS download, and interrupts the HTTP request that runs. */
 static cell AMX_NATIVE_CALL _ispConfCancel(AMX *amx, cell *params)
 {
-	if (cmd_func != 0) {
+	if (cmd_func != 0 && cmd_dead == 0) {
 		cmd_abort = 1;
 		if (http_file != NULL)
 			pthread_kill(cmd_tid, SIGUSR1);
