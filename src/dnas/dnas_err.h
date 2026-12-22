@@ -62,4 +62,7 @@
 #define SCE_DNAS2_ERR_MARKER (-10201)
 #define SCE_DNAS2_ERR_DIGEST (-10202)
 
+/* The scripts get a DNAS error as a result of its own range (natives_cdl.cpp, the ispconf module). */
+#define DNAS_RESULT(err) ((err) - 20000)
+
 #endif

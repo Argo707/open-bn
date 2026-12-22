@@ -28,6 +28,7 @@
 
 #include <stdexcept>
 #include "dnas/dnas2cdl.h"
+#include "dnas/dnas_err.h"
 #include "dnas/scednas2.h"
 #include "lib/scepfsd.h"
 #include "fs/bbfile.h"
@@ -686,12 +687,6 @@ AMX_NATIVE_INFO smallext_dnas_p[] = {
 	{ 0, 0 },
 };
 
-/* Parameter of sceDNAS2Init and status of sceDNAS2GetStatus share one buffer. */
-union DnasAuthWork {
-	DNAS2InitConf param;
-	DNAS2Status status;
-};
-
 /* Loads a whole file into memory and stores its length in *size. */
 static void *dnas_load_file(const char *path, int *size)
 {
@@ -721,7 +716,7 @@ static void *dnas_load_file(const char *path, int *size)
 /* Body of the authStart job, a state machine: 1 = sceDNAS2Init with the DNAS
    file data, 3 = sceDNAS2AuthInstall, 4 = wait on the status (sceDNAS2Abort
    after 30 s without progress), 2 = close, or retry from 3 after "different
-   HDD". g_authResult gets 0 on success, otherwise the DNAS code - 20000. */
+   HDD". g_authResult gets 0 on success, otherwise DNAS_RESULT of the DNAS code. */
 static void auth_job_run(thJob *job)
 {
 	char path[128];
@@ -764,7 +759,7 @@ static void auth_job_run(thJob *job)
 			if (r < 0) {
 				fprintf(stderr, "return value of sceDNAS2Init(): %d\n", r);
 				state = 0;
-				g_authResult = r - 20000;
+				g_authResult = DNAS_RESULT(r);
 			} else
 				state = 3;
 			break;
@@ -774,7 +769,7 @@ static void auth_job_run(thJob *job)
 			if (r < 0) {
 				fprintf(stderr, "return value of sceDNAS2AuthInstall() = %d\n", r);
 				state = 2;
-				g_authResult = r - 20000;
+				g_authResult = DNAS_RESULT(r);
 			} else {
 				startTick = tickcount();
 				state = 4;
@@ -782,16 +777,19 @@ static void auth_job_run(thJob *job)
 			break;
 		case 4:
 			memset(&w.status, 0, sizeof(w.status));
-			if (sceDNAS2GetStatus(&w.status) >= 0 && w.status.code != 5 && w.status.code != 8) {
-				if (w.status.code == 6 && w.status.sub_code == -109) {
+			if (sceDNAS2GetStatus(&w.status) >= 0 && w.status.code != SCE_DNAS2_STATUS_DONE
+			    && w.status.code != SCE_DNAS2_STATUS_DATA_READY) {
+				if (w.status.code == SCE_DNAS2_STATUS_ERROR
+				    && w.status.sub_code == SCE_DNAS_ERR_DIFFERENT_HDD) {
 					fprintf(stderr, "different HDD\n");
 					retry = 1;
-				} else if (w.status.code == 6 || w.status.code == 7) {
+				} else if (w.status.code == SCE_DNAS2_STATUS_ERROR
+				    || w.status.code == SCE_DNAS2_STATUS_NET_ERROR) {
 					fprintf(stderr, "state: %d, sub: %d\n", w.status.code, w.status.sub_code);
-					g_authResult = w.status.sub_code - 20000;
-				} else if (w.status.code == 2) {
+					g_authResult = DNAS_RESULT(w.status.sub_code);
+				} else if (w.status.code == SCE_DNAS2_STATUS_STOPPED) {
 					fprintf(stderr, "DNAS aborted ...\n");
-					g_authResult = -20601;
+					g_authResult = DNAS_RESULT(SCE_DNAS_ERR_ABORTED);
 				} else {
 					if (!canceled) {
 						if (last != w.status.progress) {

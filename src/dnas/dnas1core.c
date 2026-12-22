@@ -11,6 +11,7 @@
 #include "dnas1msg.h"
 #include "dnas1recv.h"
 #include "scednas1_state.h"
+#include "scednas2.h"
 #include "thread/scesema.h"
 
 /* State id: action code in bits 24 and up plus the three one-byte verdicts,
@@ -63,13 +64,13 @@ int _sce_dnas1_set_state(int newstate, int action, int arg)
 	switch (newstate) {
 	case 0:
 		if (action < 0) {
-			st->code = 2;
+			st->code = SCE_DNAS2_STATUS_STOPPED;
 			st->sub_code = 0;
 		} else if (action == 10 || action == 11) {
 			if (action == 10)
-				st->code = 6;
+				st->code = SCE_DNAS2_STATUS_ERROR;
 			else if (action == 11)
-				st->code = 7;
+				st->code = SCE_DNAS2_STATUS_NET_ERROR;
 			st->sub_code = arg;
 		} else {
 			int k;
@@ -77,19 +78,19 @@ int _sce_dnas1_set_state(int newstate, int action, int arg)
 			switch (action) {
 			case 4:
 				k = 1;
-				st->code = 5;
+				st->code = SCE_DNAS2_STATUS_DONE;
 				break;
 			case 8:
 				k = 2;
-				st->code = 5;
+				st->code = SCE_DNAS2_STATUS_DONE;
 				break;
 			case 7:
 				k = 3;
-				st->code = 5;
+				st->code = SCE_DNAS2_STATUS_DONE;
 				break;
 			case 13:
 				k = 4;
-				st->code = 5;
+				st->code = SCE_DNAS2_STATUS_DONE;
 				break;
 			default:
 				ret = -1;
@@ -130,7 +131,7 @@ int _sce_dnas1_set_state(int newstate, int action, int arg)
 			st->progress = 3;
 			break;
 		case 7:
-			st->code = 8;
+			st->code = SCE_DNAS2_STATUS_DATA_READY;
 			st->progress = 7;
 			st->sub_code = MKID(3);
 			break;

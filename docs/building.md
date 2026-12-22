@@ -14,7 +14,9 @@ T=<target>` builds only `bn`, one module, one program or the scripts (`script`);
 1. **Assets.** The rows of `config/assets.txt` are cut from `orig/bn-jpn.elf` into `assets/`, as the
    body of a C initializer that a source includes (`#include "../assets/chloe/stage1.inc"`): sound
    banks, VU1 microcode, the encrypted Chloe stages, the ATOK tables, DNAS keys and tables, CFD keys.
-   The SHA1 of each piece is checked.
+   The SHA1 of the executable is checked. A module with a `config/modules/<name>/assets.txt`
+   (`ispconf`) has its own assets, cut from the original module, which `tools/fetch.py` downloads, into
+   `assets/modules/<name>/`.
 2. **Units.** Every unit of `config/units.txt` is compiled with Sony gcc 2.95.2 at `-O2` plus the
    flags of its row, and assembled with gas 2.9EE into `build/obj/<unit>/out.o`. A unit is rebuilt
    only if its command changed or a file in gcc's dependency list is newer than its object. An
@@ -44,7 +46,7 @@ as and the ld in use are the patched ones.
 
 ## Modules
 
-A module is built like `bn` from `config/modules/<name>/units.txt`, without assets: its objects go
+A module is built like `bn` from `config/modules/<name>/units.txt`: its objects go
 into `build/modules/<name>/obj/`, and ld links them with `-shared -soname <name>.so` between the kit's
 `crti.o`/`crtbegin.o` and `crtend.o`/`crtn.o`, as `g++ -shared` does, into `build/modules/<name>.so`.
 No library is linked: the undefined symbols of a module (functions of `bn` such as `amx_GetAddr`, and
@@ -106,12 +108,10 @@ cd /opt0/bn/modules
 wget -O top.so.new http://<pc>:8000/modules/top.so && chmod 700 top.so.new && mv top.so.new top.so
 ```
 
-`top.so` is loaded by the Top Menu (`/opt0/bn/script/top.xml`) at every boot, `photo.so`,
-`moviedata.so`, `netconf.so` and `download.so` by the pages whose scripts call their natives (declared
-in `src/bnx/include/photo.inc` and `netconf.inc`, and by the scripts themselves for `moviedata` and
-`download`: `src/bnx/movie/*.sma`, `src/bnx/system/download.sma`): the photo pages, the movie pages,
-the downloads and the network settings. `pfsd` replaces `/opt0/bn/pfsd/pfsd` the same way
-(`http://<pc>:8000/programs/pfsd/pfsd`, `chmod 755`) and runs from the next boot.
+`top.so` is loaded by the Top Menu (`/opt0/bn/script/top.xml`) at every boot, the other modules by the pages
+whose scripts call their natives (declared in `src/bnx/include/<module>.inc`, or by the scripts themselves
+for `moviedata` and `download`). `pfsd` replaces `/opt0/bn/pfsd/pfsd` the same way (`http://<pc>:8000/programs/pfsd/pfsd`,
+`chmod 755`) and runs from the next boot.
 
 The scripts go next to the encrypted modules, in `/opt0/bn/script/`, and run where a page names
 them: `<SCRIPT src="../parts/album_item.amx" ...>` (`docs/scripts.md`). The page XMLs come with

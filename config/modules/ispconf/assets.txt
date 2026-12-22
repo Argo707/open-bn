@@ -1,0 +1,9 @@
+# Data taken from the original ispconf.so at build time (never committed): tools/build.py cuts each row
+# from the module tools/fetch.py extracts and writes assets/modules/ispconf/<file>, which the source
+# includes with a path relative to itself. Same format as config/assets.txt:
+#   name | address in ispconf.so | bytes | file in assets/modules/ispconf/
+
+# The pass phrase and the encrypted authentication data the module gives to sceDNAS2Init to download the
+# settings of an ISP.
+pass_phrase         | 0x60032CE0 | 8     | pass_phrase.inc
+encrypted_auth_data | 0x60032CE8 | 65856 | encrypted_auth_data.inc

@@ -19,11 +19,6 @@
 #include "dnas_prot.h"
 #include "thread/scesema.h"
 
-/* Download request: only the size is read. */
-typedef struct {
-	unsigned int size;
-} Dnas2DlReq;
-
 /* The DNAS state blob shared by the DNAS1 and DNAS2 code; the module-ready
    flag below is private to the sceDNAS2* functions of this file. */
 sce_dnas1_state _sce_dnas1_common;
@@ -267,14 +262,14 @@ int sceDNAS2AuthInstall(void)
 
 	ctx->msg_arg = 1;
 	sce_sema_waitsema(_sce_dnas1_common.lock_sema);
-	req->code = 3;
+	req->code = SCE_DNAS2_STATUS_INSTALL;
 	req->progress = 1;
 	sce_sema_signalsema(_sce_dnas1_common.lock_sema);
 	_sce_dnas1_core_wakeup();
 	return 0;
 }
 
-int sceDNAS2AuthDataDownload(Dnas2DlReq *p)
+int sceDNAS2AuthDataDownload(DNAS2DownloadReq *p)
 {
 	sce_dnas1_state *ctx = &_sce_dnas1_common;
 	sce_dnas1_status *req = &_sce_dnas1_common.status;
@@ -297,7 +292,7 @@ int sceDNAS2AuthDataDownload(Dnas2DlReq *p)
 	if (_sce_dnas1_core_in_sleep() == 0)
 		return -3;
 
-	if (p->size > 0xffff)
+	if (p->slot > 0xffff)
 		return -4;
 
 	ctx->dl_req = p;
@@ -318,7 +313,7 @@ int sceDNAS2AuthDataDownload(Dnas2DlReq *p)
 
 	ctx->msg_arg = 1;
 	sce_sema_waitsema(_sce_dnas1_common.lock_sema);
-	req->code = 4;
+	req->code = SCE_DNAS2_STATUS_DOWNLOAD;
 	req->progress = 1;
 	sce_sema_signalsema(_sce_dnas1_common.lock_sema);
 	_sce_dnas1_core_wakeup();
@@ -326,7 +321,7 @@ int sceDNAS2AuthDataDownload(Dnas2DlReq *p)
 	return 0;
 }
 
-int sceDNAS2AuthDataDownload2(Dnas2DlReq *p, int flag)
+int sceDNAS2AuthDataDownload2(DNAS2DownloadReq *p, int flag)
 {
 	sce_dnas1_state *ctx = &_sce_dnas1_common;
 	sce_dnas1_status *req = &_sce_dnas1_common.status;
@@ -347,7 +342,7 @@ int sceDNAS2AuthDataDownload2(Dnas2DlReq *p, int flag)
 	}
 
 	if (_sce_dnas1_core_in_sleep() > 0) {
-		if (p->size > 0xffff)
+		if (p->slot > 0xffff)
 			return -4;
 
 		ctx->dl_req = p;
@@ -368,20 +363,20 @@ int sceDNAS2AuthDataDownload2(Dnas2DlReq *p, int flag)
 
 		ctx->msg_arg = flag;
 		sce_sema_waitsema(_sce_dnas1_common.lock_sema);
-		req->code = 4;
+		req->code = SCE_DNAS2_STATUS_DOWNLOAD;
 		req->progress = 1;
 		sce_sema_signalsema(_sce_dnas1_common.lock_sema);
 		_sce_dnas1_core_wakeup();
 		_sce_dnas1_incr_data_wait();
 	} else if (_sce_dnas1_core_in_data() > 0) {
-		if (p->size > 0xffff)
+		if (p->slot > 0xffff)
 			return -4;
 
 		ctx->dl_req = p;
 		ctx->action.bits.category = 2;
 		ctx->msg_arg = flag;
 		sce_sema_waitsema(_sce_dnas1_common.lock_sema);
-		req->code = 4;
+		req->code = SCE_DNAS2_STATUS_DOWNLOAD;
 		req->progress = 3;
 		sce_sema_signalsema(_sce_dnas1_common.lock_sema);
 		_sce_dnas1_incr_data_wait();
@@ -432,7 +427,7 @@ int sceDNAS2AuthGetUniqueID(void *p)
 
 	ctx->msg_arg = 1;
 	sce_sema_waitsema(_sce_dnas1_common.lock_sema);
-	req->code = 9;
+	req->code = SCE_DNAS2_STATUS_UNIQUE_ID;
 	req->progress = 1;
 	sce_sema_signalsema(_sce_dnas1_common.lock_sema);
 	_sce_dnas1_core_wakeup();
