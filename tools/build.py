@@ -11,7 +11,9 @@ config/programs/<name>/ with a units.txt) and script, the scripts of the pages. 
 of them are built.
 
 1. Assets: every row of config/assets.txt is cut from orig/bn-jpn.elf into assets/<file>, as the
-   body of a C initializer that a source #includes. They are never committed.
+   body of a C initializer that a source #includes. They are never committed. A module with a
+   config/modules/<name>/assets.txt has its own, cut from the original module (tools/fetch.py) into
+   assets/modules/<name>/<file>.
 2. Units: every unit of config/units.txt is compiled with Sony gcc 2.95.2 (-O2 plus the flags of
    its row) and assembled with gas 2.9EE into build/obj/<unit>/out.o. A unit is rebuilt only if its
    command changed or a file in gcc's dependency list is newer than its object. An implicit function
@@ -19,7 +21,7 @@ of them are built.
 3. Link: the shared libraries go into build/libs/ (from build/dl/, tools/fetch.py, and the kit);
    ld 2.9EE links the crt files and the units in the order of config/units.txt; the result is
    stripped into build/bn.elf.
-A module is built the same way from config/modules/<name>/units.txt, without assets: its objects
+A module is built the same way from config/modules/<name>/units.txt: its objects
 go into build/modules/<name>/obj/, and ld -shared links them with the crt files, without libraries
 (the undefined symbols of a module are resolved by bn and the libraries it has loaded), into
 build/modules/<name>.so; every symbol it imports must be defined by build/bn.elf or one of those
@@ -59,6 +61,8 @@ LIBS = 'build/libs'
 ELF = 'build/bn.elf'
 MODULES = 'config/modules'                              # config/modules/<name>/units.txt
 MODULES_OUT = 'build/modules'
+# the original modules with an assets.txt, with the sha1 tools/fetch.py checked
+MODULE_ORIG = {'ispconf': f'{DP}/ispconf.so'}
 PROGRAMS = 'config/programs'                            # config/programs/<name>/units.txt, libs.txt
 PROGRAMS_OUT = 'build/programs'
 SCRIPT_SRC = 'src/bnx'                                  # src/bnx/<path>.sma
@@ -176,28 +180,45 @@ def unit_dir(src, obj=OBJ):
     return f'{obj}/' + re.sub(r'[^A-Za-z0-9_]', '_', src)
 
 
-def assets():
-    """Writes the changed assets; returns how many."""
-    if not os.path.exists(ORIG):
-        fail(f'{ORIG} missing (see Building in README.md)')
-    raw = open(ORIG, 'rb').read()
-    if sha1(raw) != ORIG_SHA1:
-        fail(f'SHA1 of {ORIG} is not {ORIG_SHA1}')
+def assets(tgts):
+    """Writes the changed assets of bn and of the modules among tgts; returns how many."""
+    wrote = 0
+    for t in tgts:
+        if t.is_bn:
+            if not os.path.exists(ORIG):
+                fail(f'{ORIG} missing (see Building in README.md)')
+            raw = open(ORIG, 'rb').read()
+            if sha1(raw) != ORIG_SHA1:
+                fail(f'SHA1 of {ORIG} is not {ORIG_SHA1}')
+            wrote += cut_assets(ASSETS, ORIG, raw, 'assets')
+        elif os.path.exists(f'{MODULES}/{t.name}/assets.txt'):
+            conf = f'{MODULES}/{t.name}/assets.txt'
+            if t.name not in MODULE_ORIG:
+                fail(f'{conf}: no original module for it in MODULE_ORIG')
+            orig = MODULE_ORIG[t.name]
+            if not os.path.exists(orig):
+                fail(f'{orig} missing: run python3 tools/fetch.py')
+            wrote += cut_assets(conf, orig, open(orig, 'rb').read(), f'assets/modules/{t.name}')
+    return wrote
+
+
+def cut_assets(conf, orig, raw, out):
+    """Cuts the rows of conf from raw, the contents of orig, into out/; returns how many changed."""
     from elftools.elf.elffile import ELFFile
     import io
     secs = [s.header for s in ELFFile(io.BytesIO(raw)).iter_sections()
             if s.header.sh_type != 'SHT_NOBITS' and s.header.sh_size]
     wrote = 0
-    for name, addr, size, dest in rows(ASSETS):
+    for name, addr, size, dest in rows(conf):
         a, n = int(addr, 16), int(size)
         h = next((h for h in secs if h.sh_addr <= a and a + n <= h.sh_addr + h.sh_size), None)
         if h is None:
-            fail(f'asset {name}: 0x{a:x}+{n} is outside the sections of {ORIG}')
+            fail(f'asset {name}: 0x{a:x}+{n} is outside the sections of {orig}')
         b = raw[h.sh_offset + a - h.sh_addr:][:n]
-        text = '\n'.join([f'/* {name}: from {ORIG} (tools/build.py), do not edit. */']
+        text = '\n'.join([f'/* {name}: from {orig} (tools/build.py), do not edit. */']
                          + ['    ' + ', '.join(f'0x{x:02x}' for x in b[i:i + 12]) + ','
                             for i in range(0, n, 12)]) + '\n'
-        path = os.path.join('assets', dest)
+        path = os.path.join(out, dest)
         if not os.path.exists(path) or open(path).read() != text:
             os.makedirs(os.path.dirname(path), exist_ok=True)
             open(path, 'w').write(text)
@@ -475,8 +496,8 @@ def main():
     for t, units in work:
         if not units:
             fail(f'{t.units} has no units')
-    if '--no-assets' not in args and any(t.is_bn for t in tgts):
-        n = assets()
+    if '--no-assets' not in args:
+        n = assets(tgts)
         print(f'assets     {n} written' if n else 'assets     up to date')
     with ThreadPoolExecutor(jobs) as ex:
         res = {t.name: list(ex.map(lambda u: compile_unit(*u, t.obj), units)) for t, units in work}

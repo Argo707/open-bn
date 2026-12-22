@@ -13,8 +13,9 @@ downloaded again. Three sources:
      missing tools/fetch_kit.py downloads it), extracted with rpm2cpio + cpio in the
      open-bn-env container into build/dl/gcc29/x/.
   2. PSBBN Definitive Patch v4.1.0 (archive.org, 143 MB): PSBBN's libc and ld.so, libstdc++,
-     libocm and libfreetype, the libraries bn runs with. Extracted into build/dl/dp41/ under
-     the real file name (the tar has symlinks).
+     libocm and libfreetype, the libraries bn runs with, and the original modules some assets are
+     taken from (config/modules/<name>/assets.txt). Extracted into build/dl/dp41/ under the real file
+     name (the tar has symlinks).
   3. Unity (github.com/ThrowTheSwitch/Unity), the unit test framework of the tests in tests/
      (`make test`): its three sources, into build/dl/unity/.
 """
@@ -49,6 +50,7 @@ DP_FILES = {  # tar member (the real file, not the symlink) -> sha1
     './__linux.1/usr/lib/libstdc++-3-libc6.2-2-2.10.0.so': 'cb6dba42929cf2fadf8505961ae1b934e454bcb4',
     './__linux.4/bn/openmg/libocm.so.1.3': 'b594348548288815bfd054fb531b136ab55db067',
     './__linux.4/bn/usr/lib/libfreetype.so.6.1.0': '9be5fd94ac92f70a41393c7be831ceb13ec2f2e7',
+    './__linux.4/bn/modules/ispconf.so': 'c820529de3858916b15df4ff2615e92e7e3144a5',
 }
 
 UNITY_URL = 'https://raw.githubusercontent.com/ThrowTheSwitch/Unity/v2.7.0/src'
