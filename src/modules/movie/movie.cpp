@@ -4,7 +4,6 @@
  */
 
 #include <stdio.h>
-#include <stdlib.h>
 #include <string.h>
 #include <iostream.h>
 #include <string>
@@ -17,6 +16,7 @@
 #include "fw/fw_pk.h"
 #include "gfx/bt2ipu.h"
 #include "ime/conkbd.h"
+#include "input/mypad.h"
 #include "lib/mymalloc.h"
 #include "lib/mymalloc2.h"
 #include "natives/smallext.h"
@@ -31,16 +31,6 @@
  * panel, L2 and R2 scan backwards and forwards, LEFT and RIGHT move the cursor, UP and DOWN
  * switch an L2 or R2 scan between fast and slow.
  */
-#define PAD_SELECT 0x0001
-#define PAD_START 0x0008
-#define PAD_UP 0x0010
-#define PAD_RIGHT 0x0020
-#define PAD_DOWN 0x0040
-#define PAD_LEFT 0x0080
-#define PAD_L2 0x0100
-#define PAD_R2 0x0200
-#define PAD_CIRCLE 0x2000
-#define PAD_CROSS 0x4000
 
 /*
  * What play_loop is doing: scanning while CIRCLE (on a panel button) or a shoulder button is
@@ -61,6 +51,40 @@ enum {
 	MODE_STOPPING
 };
 
+/* The scans, by mode: the request to libmovie, the state it gives and the button that is held. */
+static const struct Scan {
+	int (*start)();
+	int state;
+	int button;
+} scans[] = {
+	{ 0, 0, 0 }, /* MODE_NORMAL */
+	{ movieFastForward, MOVIE_STATE_FAST_FORWARD, PAD_CIRCLE }, /* MODE_HOLD_FAST_FORWARD */
+	{ movieFastReverse, MOVIE_STATE_FAST_REVERSE, PAD_CIRCLE }, /* MODE_HOLD_FAST_REVERSE */
+	{ movieFastForward, MOVIE_STATE_FAST_FORWARD, PAD_R2 }, /* MODE_R2_FAST_FORWARD */
+	{ movieFastReverse, MOVIE_STATE_FAST_REVERSE, PAD_L2 }, /* MODE_L2_FAST_REVERSE */
+	{ movieSlowForward, MOVIE_STATE_SLOW_FORWARD, PAD_CIRCLE }, /* MODE_HOLD_SLOW_FORWARD */
+	{ movieSlowReverse, MOVIE_STATE_SLOW_REVERSE, PAD_CIRCLE }, /* MODE_HOLD_SLOW_REVERSE */
+	{ movieSlowForward, MOVIE_STATE_SLOW_FORWARD, PAD_R2 }, /* MODE_R2_SLOW_FORWARD */
+	{ movieSlowReverse, MOVIE_STATE_SLOW_REVERSE, PAD_L2 }, /* MODE_L2_SLOW_REVERSE */
+};
+#define MODE_IS_SCAN(mode) ((mode) > MODE_NORMAL && (mode) < MODE_RELEASED)
+
+/* What play_loop keeps between frames. */
+struct Playback {
+	int mode;
+	int state, previousState; /* MOVIE_STATE_*; a scan goes back to previousState */
+	int action, button; /* of the panel, from readPad */
+	Playback()
+	        : mode(MODE_NORMAL), state(MOVIE_STATE_PLAY), previousState(MOVIE_STATE_PLAY), action(GUI_ACTION_NONE),
+	          button(GUI_BUTTON_NONE)
+	{}
+	void setState(int newState)
+	{
+		previousState = state;
+		state = newState;
+	}
+};
+
 /* A press stays on the panel for at least this many frames. */
 #define PRESS_MIN_FRAMES 12
 
@@ -69,13 +93,8 @@ struct myMallocArea {
 	void *base;
 	myMallocArea(void *p, void *b) : aligned(p), base(b) {}
 };
-string g_performance_logFilePath;
-string g_performance_allFilePath;
 static vector<myMallocArea> areas, areas2;
 static vector<string> playlist;
-int g_performance_on = 0;
-int g_performance_loopTime;
-int g_performance_loopCount;
 static int currentMovie;
 static int initialized;
 int g_vbstartCount;
@@ -188,66 +207,64 @@ extern "C" void Exit()
 
 static inline void tracePath(const char *label, const string &path);
 
-/* Formats the device of a mounted partition ("pfs0:"). */
-struct DeviceFormatter {
-	typedef char Name[48];
-	~DeviceFormatter() {}
-	void operator()(Name &device, const char *format, int unit) const { sprintf(device, format, unit); }
-};
+#define PFS_URL "pfs:/"
+#define FILE_URL "file:"
+
+static bool hasPrefix(const string &url, const char *prefix)
+{
+	return url.substr(0, strlen(prefix)) == prefix;
+}
+
+/* Splits a "pfs:/partition/path" URL into the partition and "/path"; false for another URL or without a path. */
+static bool splitPfsUrl(const string &url, string *partition, string *path)
+{
+	if (!hasPrefix(url, PFS_URL))
+		return false;
+	int start = strlen(PFS_URL), end = url.find('/', start);
+	if (end == -1)
+		return false;
+	*partition = url.substr(start, end - start);
+	*path = url.substr(end);
+#ifndef NDEBUG
+	tracePath("partition = ", *partition);
+#endif
+	return true;
+}
 
 /*
  * Returns the path of a movie URL: "pfs:/partition/path" mounts the partition (setting *mounted)
  * and gives "pfsN:/path", or "" if there is no path or the mount fails; "file:path" gives path;
  * anything else is returned as it is.
  */
-static string mountMovie(string url, int *mounted)
+static string mountMovie(const string &url, int *mounted)
 {
+	string partition, path;
+
 	*mounted = 0;
-	if (url.substr(0, 5) == "pfs:/") {
-		string result;
-		{
-			string partition, path;
-			url = url.substr(5);
-			int sep = url.find_first_of("/");
-			if (sep != -1) {
-				partition = url.substr(0, sep);
-				path = url.substr(sep);
-#ifndef NDEBUG
-				tracePath("partition = ", partition);
-#endif
-				int unit = BBpfsMounter(partition);
-				*mounted = 1;
-				if (unit >= 0) {
-					DeviceFormatter::Name device;
-					DeviceFormatter formatDevice;
-					formatDevice(device, "pfs%d:", unit);
-					result = string(device) + path;
-				}
-			}
-		}
-		return result;
-	} else if (url.substr(0, 5) == "file:")
-		url = url.substr(5);
-	return url;
+	if (splitPfsUrl(url, &partition, &path)) {
+		int unit = BBpfsMounter(partition);
+		if (unit < 0)
+			return "";
+		char device[16];
+		sprintf(device, "pfs%d:", unit);
+		*mounted = 1;
+		return device + path;
+	}
+	if (hasPrefix(url, PFS_URL))
+		return "";
+	return hasPrefix(url, FILE_URL) ? url.substr(strlen(FILE_URL)) : url;
 }
 
 /* Unmounts the partition of a "pfs:/" URL. */
-static void unmountMovie(string url)
+static void unmountMovie(const string &url)
 {
-	if (url.substr(0, 5) == "pfs:/") {
-		string partition;
-		url = url.substr(5);
-		int sep = url.find_first_of("/");
-		if (sep != -1) {
-			partition = url.substr(0, sep);
+	string partition, path;
+
+	if (splitPfsUrl(url, &partition, &path)) {
+		int ret = BBpfsUnMounter(partition);
 #ifndef NDEBUG
-			tracePath("partition = ", partition);
+		cout << "ret = " << ret << endl;
 #endif
-			int ret = BBpfsUnMounter(partition);
-#ifndef NDEBUG
-			cout << "ret = " << ret << endl;
-#endif
-		}
 	}
 }
 
@@ -255,7 +272,7 @@ static void unmountMovie(string url)
  * Fills spec for entry index of the play list, mounting its partition (see unmountMovie); returns -1, with nothing
  * mounted, if the movie has no path, or a too long one, or if the sound output is not open.
  */
-static int setupMovie(MovieSpec *spec, int index, int waitAtEnd, int startMode)
+static int setupMovie(MovieSpec *spec, int index)
 {
 	memset(spec, 0, sizeof(*spec));
 	string url = playlist[index];
@@ -273,23 +290,6 @@ static int setupMovie(MovieSpec *spec, int index, int waitAtEnd, int startMode)
 	spec->mounted = mounted;
 	spec->useExternalDsp = 1;
 	spec->dsp = g_dspFd;
-	spec->waitAtEnd = waitAtEnd;
-	spec->startMode = startMode;
-	if (g_performance_on) {
-		spec->index = index;
-		spec->listSize = playlist.size();
-		strcpy(spec->logPath, g_performance_logFilePath.c_str());
-		strcpy(spec->allPath, g_performance_allFilePath.c_str());
-		spec->loopTime = g_performance_loopTime;
-		spec->loopCount = g_performance_loopCount;
-	} else {
-		spec->index = 0;
-		spec->listSize = playlist.size();
-		spec->logPath[0] = 0;
-		spec->allPath[0] = 0;
-		spec->loopTime = 0;
-		spec->loopCount = 0;
-	}
 	return 0;
 }
 
@@ -402,215 +402,175 @@ static void stopPlayback(int *action, int *button, int mode)
 	g_vbstartCount = BNAPI::BeginFrame();
 }
 
+static bool pause(Playback *p)
+{
+	if (!moviePause())
+		return false;
+	p->setState(MOVIE_STATE_PAUSE);
+	return true;
+}
+
+static bool resume(Playback *p)
+{
+	if (!movieResume())
+		return false;
+	p->setState(MOVIE_STATE_RESUME);
+	return true;
+}
+
+static void togglePause(Playback *p)
+{
+	if (p->state == MOVIE_STATE_PAUSE)
+		resume(p);
+	else
+		pause(p);
+}
+
+static void stop(Playback *p)
+{
+	if (movieStop()) {
+		p->mode = MODE_STOPPING;
+		stopPlayback(&p->action, &p->button, p->mode);
+		p->setState(MOVIE_STATE_STOP);
+	}
+}
+
+/* Starts the scan of a mode, or changes the speed of the current one. */
+static void startScan(Playback *p, int mode)
+{
+	if (scans[mode].start()) {
+		if (p->mode == MODE_NORMAL)
+			p->previousState = p->state;
+		p->state = scans[mode].state;
+		p->mode = mode;
+	}
+}
+
+/* CIRCLE on a button of the panel: the scans last while it is held, the others need a new press. */
+static void pressPanelButton(Playback *p, int button, bool pressed)
+{
+	switch (button) {
+	case GUI_BUTTON_PLAY:
+		if (pressed && p->state == MOVIE_STATE_PAUSE)
+			resume(p);
+		break;
+	case GUI_BUTTON_PAUSE:
+		if (pressed)
+			togglePause(p);
+		break;
+	case GUI_BUTTON_STOP:
+		if (pressed)
+			stop(p);
+		break;
+	case GUI_BUTTON_FAST_REVERSE:
+		startScan(p, MODE_HOLD_FAST_REVERSE);
+		break;
+	case GUI_BUTTON_FAST_FORWARD:
+		startScan(p, MODE_HOLD_FAST_FORWARD);
+		break;
+	case GUI_BUTTON_SLOW_FORWARD:
+		startScan(p, MODE_HOLD_SLOW_FORWARD);
+		break;
+	case GUI_BUTTON_SLOW_REVERSE:
+		startScan(p, MODE_HOLD_SLOW_REVERSE);
+		break;
+	}
+}
+
+/* Drives libmovie from the pad: pad holds the buttons held, pressed those just pressed. */
+static void handlePad(Playback *p, int pad, int pressed, int cursor)
+{
+	switch (p->mode) {
+	case MODE_NORMAL:
+		if (pressed & PAD_CROSS)
+			stop(p);
+		else if ((pad & PAD_CIRCLE) && movieguiIsEnable(cursor) && movieguiIsShow() == 1)
+			pressPanelButton(p, cursor, pressed & PAD_CIRCLE);
+		else if (pressed & PAD_START)
+			togglePause(p);
+		else if (pad & PAD_R2)
+			startScan(p, MODE_R2_FAST_FORWARD);
+		else if (pad & PAD_L2)
+			startScan(p, MODE_L2_FAST_REVERSE);
+		break;
+	case MODE_R2_SLOW_FORWARD:
+		if (pad & PAD_UP)
+			startScan(p, MODE_R2_FAST_FORWARD);
+		break;
+	case MODE_L2_SLOW_REVERSE:
+		if (pad & PAD_UP)
+			startScan(p, MODE_L2_FAST_REVERSE);
+		break;
+	case MODE_R2_FAST_FORWARD:
+		if (pad & PAD_DOWN)
+			startScan(p, MODE_R2_SLOW_FORWARD);
+		break;
+	case MODE_L2_FAST_REVERSE:
+		if (pad & PAD_DOWN)
+			startScan(p, MODE_L2_SLOW_REVERSE);
+		break;
+	}
+}
+
+/* Ends a scan whose button was released: pauses, then resumes if the movie was playing before it. */
+static void endScan(Playback *p, int pad)
+{
+	if (MODE_IS_SCAN(p->mode) && !(pad & scans[p->mode].button))
+		p->mode = MODE_RELEASED;
+	if (p->mode == MODE_RELEASED && moviePause())
+		p->mode = MODE_RESTORE;
+	if (p->mode == MODE_RESTORE) {
+		if (p->previousState == MOVIE_STATE_RESUME || p->previousState == MOVIE_STATE_PLAY) {
+			if (resume(p))
+				p->mode = MODE_NORMAL;
+		} else {
+			p->setState(MOVIE_STATE_PAUSE);
+			p->mode = MODE_NORMAL;
+		}
+	}
+}
+
 /*
  * Plays the started movie full screen until it ends or is stopped, driving libmovie and the panel
  * from the pad; returns the error of the movie, 0 if none.
  */
 static int play_loop()
 {
-	int err = 0;
-	int lastPad = 0, state = MOVIE_STATE_PLAY, previousState = MOVIE_STATE_PLAY, mode = MODE_NORMAL;
-	int action = GUI_ACTION_NONE, button = GUI_BUTTON_NONE;
+	int err = 0, lastPad = 0;
+	Playback playback;
 	MovieStatus status;
 
-	movieguiSetBtnState(GUI_BUTTON_PLAY, 1);
-	movieguiSetBtnState(GUI_BUTTON_PAUSE, 1);
-	movieguiSetBtnState(GUI_BUTTON_STOP, 1);
-	movieguiSetBtnState(GUI_BUTTON_FAST_FORWARD, 1);
-	movieguiSetBtnState(GUI_BUTTON_FAST_REVERSE, 1);
-	movieguiSetBtnState(GUI_BUTTON_SLOW_FORWARD, 1);
-	movieguiSetBtnState(GUI_BUTTON_SLOW_REVERSE, 1);
+	for (int i = 0; i < GUI_BUTTON_COUNT; i++)
+		movieguiSetBtnState(i, 1);
 	BNAPI::BeginFullScreen();
 	BNAPI::EndFrame();
-	do {
+	for (;;) {
 		g_vbstartCount = BNAPI::BeginFrame();
 		BNAPI::PadRead();
 		int pad = BNAPI::GetPadState();
-		unsigned short pressed = pad & ~lastPad;
 		int cursor = movieguiGetCursorOfGui();
-		readPad(&action, &button, cursor, state, mode);
+		readPad(&playback.action, &playback.button, cursor, playback.state, playback.mode);
 		if (movieIsFinished()) {
 			movieGetMovieStatus(&status);
 			err = status.error;
-			if (err) {
+			if (err)
 				printf("movie status err break : errNo=%d\n", err);
+			if (err || movieguiIsShow() != 1)
 				break;
-			}
-			if (movieguiIsShow() != 1)
-				break;
-			action = GUI_ACTION_HIDE;
-			mode = MODE_STOPPING;
+			playback.action = GUI_ACTION_HIDE; /* fade the panel out before leaving */
+			playback.mode = MODE_STOPPING;
 		}
-		if ((state == MOVIE_STATE_FAST_FORWARD || state == MOVIE_STATE_FAST_REVERSE
-		        || state == MOVIE_STATE_SLOW_FORWARD || state == MOVIE_STATE_SLOW_REVERSE)
-		    && movieIsWaitingAtFinalPicture() && moviePause()) {
-			previousState = state;
-			state = MOVIE_STATE_PAUSE;
-			mode = MODE_NORMAL;
-		}
-		if ((pressed & PAD_CROSS) && mode == MODE_NORMAL) {
-			if (movieStop()) {
-				mode = MODE_STOPPING;
-				previousState = state;
-				stopPlayback(&action, &button, mode);
-				state = MOVIE_STATE_STOP;
-			}
-		} else if ((pressed & PAD_CIRCLE) && mode == MODE_NORMAL && movieguiIsEnable(cursor)
-		    && movieguiIsShow() == 1) {
-			switch (cursor) {
-			case GUI_BUTTON_PLAY:
-				if (state == MOVIE_STATE_PAUSE && movieResume()) {
-					previousState = state;
-					state = MOVIE_STATE_RESUME;
-				}
-				break;
-			case GUI_BUTTON_PAUSE:
-				if (state == MOVIE_STATE_PAUSE) {
-					if (movieResume()) {
-						previousState = state;
-						state = MOVIE_STATE_RESUME;
-					}
-				} else if (moviePause()) {
-					previousState = state;
-					state = MOVIE_STATE_PAUSE;
-				}
-				break;
-			case GUI_BUTTON_STOP:
-				if (movieStop()) {
-					mode = MODE_STOPPING;
-					previousState = state;
-					stopPlayback(&action, &button, mode);
-					state = MOVIE_STATE_STOP;
-				}
-				break;
-			case GUI_BUTTON_FAST_REVERSE:
-				if (movieFastReverse()) {
-					mode = MODE_HOLD_FAST_REVERSE;
-					previousState = state;
-					state = MOVIE_STATE_FAST_REVERSE;
-				}
-				break;
-			case GUI_BUTTON_FAST_FORWARD:
-				if (movieFastForward()) {
-					mode = MODE_HOLD_FAST_FORWARD;
-					previousState = state;
-					state = MOVIE_STATE_FAST_FORWARD;
-				}
-				break;
-			}
-		} else if ((pad & PAD_CIRCLE) && mode == MODE_NORMAL && movieguiIsEnable(cursor)
-		    && movieguiIsShow() == 1) {
-			switch (cursor) {
-			case GUI_BUTTON_FAST_REVERSE:
-				if (movieFastReverse()) {
-					mode = MODE_HOLD_FAST_REVERSE;
-					previousState = state;
-					state = MOVIE_STATE_FAST_REVERSE;
-				}
-				break;
-			case GUI_BUTTON_FAST_FORWARD:
-				if (movieFastForward()) {
-					mode = MODE_HOLD_FAST_FORWARD;
-					previousState = state;
-					state = MOVIE_STATE_FAST_FORWARD;
-				}
-				break;
-			case GUI_BUTTON_SLOW_FORWARD:
-				if (movieSlowForward()) {
-					mode = MODE_HOLD_SLOW_FORWARD;
-					previousState = state;
-					state = MOVIE_STATE_SLOW_FORWARD;
-				}
-				break;
-			case GUI_BUTTON_SLOW_REVERSE:
-				if (movieSlowReverse()) {
-					mode = MODE_HOLD_SLOW_REVERSE;
-					previousState = state;
-					state = MOVIE_STATE_SLOW_REVERSE;
-				}
-				break;
-			}
-		} else if ((pressed & PAD_START) && mode == MODE_NORMAL) {
-			if (state == MOVIE_STATE_PAUSE) {
-				if (movieResume()) {
-					previousState = state;
-					state = MOVIE_STATE_RESUME;
-				}
-			} else if (moviePause()) {
-				previousState = state;
-				state = MOVIE_STATE_PAUSE;
-			}
-		} else if ((pad & PAD_R2) && mode == MODE_NORMAL) {
-			if (movieFastForward()) {
-				mode = MODE_R2_FAST_FORWARD;
-				previousState = state;
-				state = MOVIE_STATE_FAST_FORWARD;
-			}
-		} else if ((pad & PAD_L2) && mode == MODE_NORMAL) {
-			if (movieFastReverse()) {
-				mode = MODE_L2_FAST_REVERSE;
-				previousState = state;
-				state = MOVIE_STATE_FAST_REVERSE;
-			}
-		} else if ((pad & PAD_UP) && mode == MODE_R2_SLOW_FORWARD) {
-			if (movieFastForward()) {
-				mode = MODE_R2_FAST_FORWARD;
-				state = MOVIE_STATE_FAST_FORWARD;
-			}
-		} else if ((pad & PAD_UP) && mode == MODE_L2_SLOW_REVERSE) {
-			if (movieFastReverse()) {
-				mode = MODE_L2_FAST_REVERSE;
-				state = MOVIE_STATE_FAST_REVERSE;
-			}
-		} else if ((pad & PAD_DOWN) && mode == MODE_R2_FAST_FORWARD) {
-			if (movieSlowForward()) {
-				mode = MODE_R2_SLOW_FORWARD;
-				state = MOVIE_STATE_SLOW_FORWARD;
-			}
-		} else if ((pad & PAD_DOWN) && mode == MODE_L2_FAST_REVERSE) {
-			if (movieSlowReverse()) {
-				mode = MODE_L2_SLOW_REVERSE;
-				state = MOVIE_STATE_SLOW_REVERSE;
-			}
-		}
-		if (state == MOVIE_STATE_FAST_FORWARD
-		    && (((~pad & PAD_R2) && mode == MODE_R2_FAST_FORWARD)
-		        || ((~pad & PAD_CIRCLE) && mode == MODE_HOLD_FAST_FORWARD)))
-			mode = MODE_RELEASED;
-		if (state == MOVIE_STATE_FAST_REVERSE
-		    && (((~pad & PAD_L2) && mode == MODE_L2_FAST_REVERSE)
-		        || ((~pad & PAD_CIRCLE) && mode == MODE_HOLD_FAST_REVERSE)))
-			mode = MODE_RELEASED;
-		if (state == MOVIE_STATE_SLOW_FORWARD
-		    && (((~pad & PAD_R2) && mode == MODE_R2_SLOW_FORWARD)
-		        || ((~pad & PAD_CIRCLE) && mode == MODE_HOLD_SLOW_FORWARD)))
-			mode = MODE_RELEASED;
-		if (state == MOVIE_STATE_SLOW_REVERSE
-		    && (((~pad & PAD_L2) && mode == MODE_L2_SLOW_REVERSE)
-		        || ((~pad & PAD_CIRCLE) && mode == MODE_HOLD_SLOW_REVERSE)))
-			mode = MODE_RELEASED;
-		if (mode == MODE_RELEASED && moviePause())
-			mode = MODE_RESTORE;
-		if (mode == MODE_RESTORE) {
-			if (previousState == MOVIE_STATE_RESUME || previousState == MOVIE_STATE_PLAY) {
-				if (movieResume()) {
-					previousState = state;
-					state = MOVIE_STATE_RESUME;
-					mode = MODE_NORMAL;
-				}
-			} else {
-				previousState = state;
-				state = MOVIE_STATE_PAUSE;
-				mode = MODE_NORMAL;
-			}
-		}
+		if (MOVIE_STATE_IS_TRICK(playback.state) && movieIsWaitingAtFinalPicture() && pause(&playback))
+			playback.mode = MODE_NORMAL;
+		handlePad(&playback, pad, pad & ~lastPad, cursor);
+		endScan(&playback, pad);
 		movieGetMovieStatus(&status);
 		movieguiSetTime(status.time, status.duration);
-		movieguiUpdate(action, button);
+		movieguiUpdate(playback.action, playback.button);
 		drawMovie(g_vbstartCount);
 		BNAPI::EndFrame();
 		lastPad = pad;
-	} while (!err);
+	}
 	g_vbstartCount = BNAPI::BeginFrame();
 	BNAPI::EndFullScreen();
 	return err;
@@ -671,7 +631,7 @@ static cell AMX_NATIVE_CALL n_moviePlay(AMX *amx, cell *params)
 	}
 	MovieSpec spec;
 	currentMovie = params[1];
-	if (setupMovie(&spec, currentMovie, 1, 0) < 0)
+	if (setupMovie(&spec, currentMovie) < 0)
 		return MOVIE_ERR_START;
 	int result = MOVIE_ERR_START;
 	if (initMovie() >= 0) {
@@ -778,11 +738,11 @@ static void readTime(thJob *job)
 #ifndef NDEBUG
 	tracePath("jobGetTime : ", path);
 #endif
-	long long seconds = movieGetMovieAlltime(path.c_str()) / MOVIE_CLOCK_HZ;
-	job->m_int[1] = seconds / 3600;
-	job->m_int[2] = seconds % 3600 / 60;
-	job->m_int[3] = seconds % 60;
-	if (!path.empty())
+	long long seconds = movieReadDuration(path.c_str()) / MOVIE_CLOCK_HZ;
+	job->m_int[1] = seconds / SECONDS_PER_HOUR;
+	job->m_int[2] = seconds % SECONDS_PER_HOUR / SECONDS_PER_MINUTE;
+	job->m_int[3] = seconds % SECONDS_PER_MINUTE;
+	if (mounted)
 		unmountMovie(url);
 }
 
@@ -798,25 +758,17 @@ static bool readTimeDone(thJob *job, void *arg)
 	return true;
 }
 
-/*
- * moviePerformance(logPath, allPath, loopTime, loopCount): turns on the performance logs of
- * libmovie for the next movies, emptying the two files the first time.
- */
+/* moviePerformance(logPath, allPath, loopTime, loopCount): empties the two files the first time, and does no more. */
 static cell AMX_NATIVE_CALL n_moviePerformance(AMX *amx, cell *params)
 {
-	g_performance_logFilePath = BNAPI::CellToString(amx, params[1]);
-	g_performance_allFilePath = BNAPI::CellToString(amx, params[2]);
-	g_performance_loopTime = params[3];
-	g_performance_loopCount = params[4];
-	if (!g_performance_on) {
-		FILE *fp = fopen(g_performance_logFilePath.c_str(), "wt");
-		if (fp)
-			fclose(fp);
-		fp = fopen(g_performance_allFilePath.c_str(), "wt");
+	static int emptied = 0;
+
+	for (int i = 1; !emptied && i <= 2; i++) {
+		FILE *fp = fopen(BNAPI::CellToString(amx, params[i]).c_str(), "wt");
 		if (fp)
 			fclose(fp);
 	}
-	g_performance_on = 1;
+	emptied = 1;
 	return 0;
 }
 

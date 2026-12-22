@@ -10,6 +10,11 @@
 
 /* The unit of MovieStatus.time and .duration: 90 kHz ticks, as in the MPEG time stamps. */
 #define MOVIE_CLOCK_HZ 90000
+#define SECONDS_PER_MINUTE 60
+#define SECONDS_PER_HOUR 3600
+
+/* Whether a MovieSpec.name is on a PFS partition */
+#define MOVIE_NAME_IS_PFS(name) (strncmp(name, "pfs", 3) == 0)
 
 /* Playback states: MovieStatus.state, and the state a request asks for (g_nextMode in movie_data.h). */
 enum {
@@ -19,9 +24,11 @@ enum {
 	MOVIE_STATE_RESUME, /* playing again after a pause */
 	MOVIE_STATE_FAST_FORWARD, /* I-pictures only */
 	MOVIE_STATE_FAST_REVERSE, /* I-pictures only, the file read backwards */
-	MOVIE_STATE_SLOW_FORWARD, /* also step forward */
-	MOVIE_STATE_SLOW_REVERSE /* also step reverse: see movie_stepback.c */
+	MOVIE_STATE_SLOW_FORWARD,
+	MOVIE_STATE_SLOW_REVERSE /* see movie_stepback.c */
 };
+/* Any speed but the normal one: the sound is off */
+#define MOVIE_STATE_IS_TRICK(state) ((state) >= MOVIE_STATE_FAST_FORWARD && (state) <= MOVIE_STATE_SLOW_REVERSE)
 
 /* MovieStatus.error */
 enum {
@@ -32,7 +39,6 @@ enum {
 	MOVIE_ERR_SEEK = -53112,
 	MOVIE_ERR_CLOSE = -53113,
 	MOVIE_ERR_READ = -53114,
-	MOVIE_ERR_WRITE = -53115,
 	MOVIE_ERR_MOUNT = -53120, /* the PFS partition of the file */
 	MOVIE_ERR_UMOUNT = -53121,
 	MOVIE_ERR_MPEG = -53130, /* sceMpegInit or sceMpegCreate failed */
@@ -44,13 +50,10 @@ enum {
 };
 
 typedef struct {
-	char name[MOVIE_PATH_SIZE]; /* the file; a "pfs..." name is on a PFS partition */
+	char name[MOVIE_PATH_SIZE]; /* the file (MOVIE_NAME_IS_PFS) */
 	int mounted; /* the partition is already mounted: do not mount it */
 	char device[MOVIE_PATH_SIZE], mount[MOVIE_PATH_SIZE]; /* the partition and its mount point */
 	int useExternalDsp, dsp; /* play through the caller's open dsp instead of /dev/dsp2 */
-	int startMode, waitAtEnd, index, listSize;
-	char logPath[MOVIE_PATH_SIZE], allPath[MOVIE_PATH_SIZE];
-	int loopTime, loopCount;
 } MovieSpec;
 
 typedef struct {

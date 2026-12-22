@@ -7,6 +7,7 @@
 #define MOVIE_AUDIO_H
 
 #include <pthread.h>
+#include "movie_ring.h"
 
 #define AUDIO_RATE 48000
 #define AUDIO_INTERLEAVE 512 /* bytes of one channel before the next channel's */
@@ -54,7 +55,7 @@ typedef struct {
 	pthread_mutex_t lock;
 	unsigned char *data;
 	int size;
-	volatile int put, count, total; /* the write offset, the bytes buffered, the bytes ever put */
+	volatile int put, count; /* the write offset, the bytes buffered */
 } MonoBuf;
 
 typedef struct AudioDec {
@@ -68,7 +69,7 @@ typedef struct AudioDec {
 	unsigned char *data; /* the stereo ring */
 	int size, volume;
 	int fade; /* the volume taken off at each movieUpdateStatus while stopping */
-	volatile int put, count, total; /* the write offset, the bytes buffered, the bytes ever put */
+	volatile int put, count; /* the write offset, the bytes buffered */
 	volatile int sent; /* bytes written to the device */
 	volatile int get; /* the read offset */
 	int writing; /* a write to the device is under way */
@@ -82,20 +83,20 @@ int audioDecTerm(AudioDec *a);
 void audioDecReset(AudioDec *a);
 int audioDecStart(AudioDec *a);
 void audioDecStop(AudioDec *a);
-void audioDecBeginPut(AudioDec *a, unsigned char **p0, int *n0, unsigned char **p1, int *n1);
+void audioDecBeginPut(AudioDec *a, RingSpan *span);
 void audioDecEndPut(AudioDec *a, int size);
 int audioDecSendToIOP(AudioDec *a);
 void audioDecCutDownVolume(AudioDec *a);
 int audioDecFinishedPlayAudio(AudioDec *a);
 int audioDecReadHeader(AudioDec *a, unsigned char *p);
 void audioDecConvertMonoToStereo(AudioDec *a);
-void audioDecBeginGetMono(AudioDec *a, unsigned char **p0, int *n0, unsigned char **p1, int *n1);
+void audioDecBeginGetMono(AudioDec *a, RingSpan *span);
 void audioDecEndGetMono(AudioDec *a, int size);
-void audioDecBeginPutMono(AudioDec *a, unsigned char **p0, int *n0, unsigned char **p1, int *n1);
+void audioDecBeginPutMono(AudioDec *a, RingSpan *span);
 void audioDecEndPutMono(AudioDec *a, int size);
-void monoBufBeginGet(MonoBuf *b, unsigned char **p0, int *n0, unsigned char **p1, int *n1);
+void monoBufBeginGet(MonoBuf *b, RingSpan *span);
 void monoBufEndGet(MonoBuf *b, int size);
-void monoBufBeginPut(MonoBuf *b, unsigned char **p0, int *n0, unsigned char **p1, int *n1);
+void monoBufBeginPut(MonoBuf *b, RingSpan *span);
 void monoBufEndPut(MonoBuf *b, int size);
 void monoBufCreate(MonoBuf *b);
 void monoBufDestroy(MonoBuf *b);

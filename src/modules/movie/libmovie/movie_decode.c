@@ -6,7 +6,6 @@
 #include "movie_data.h"
 #include "movie_read.h"
 #include "movie_decode.h"
-#include "movie_debug.h"
 #include "movie_mem.h"
 #include <errno.h>
 #include <sched.h>
@@ -19,7 +18,6 @@ void DecodeThreadEntry(void *arg)
 	sceMpeg *mpeg;
 	int ready = 0;
 
-	g_decTh_exist = 1;
 	mpeg = &videoDec.mpeg;
 	if (g_movieStatus.state == MOVIE_STATE_PAUSE)
 		g_canSetNextMode = 1;
@@ -52,7 +50,7 @@ void DecodeThreadEntry(void *arg)
 					space = 0;
 					do {
 						pthread_mutex_lock(&g_voBufReadCount_mutex);
-						if (voBuf.writeCount - voBuf.readCount < voBuf.size)
+						if (!voBufIsFull(&voBuf))
 							space = 1;
 						else {
 							pthread_cond_signal(&g_waitRead_cond);
@@ -83,7 +81,7 @@ void DecodeThreadEntry(void *arg)
 						int throttle = 0;
 						if (!voBufIsFull(&voBuf) && !g_sleepSendToIpu)
 							throttle = 1;
-						result = DemuxSomeData(throttle);
+						result = demuxReadData(throttle);
 						pthread_mutex_unlock(&g_demux_mutex);
 						if (result < 0) {
 							g_abort = 1;
@@ -100,9 +98,7 @@ void DecodeThreadEntry(void *arg)
 				break;
 			index = voBufGetWriteIndex(&voBuf);
 			image = voBuf.data[index];
-			g_vblankCountBeforeDecode = g_allVblankCount;
 			result = sceMpegGetPicture(mpeg, image, VO_MAX_MACROBLOCKS);
-			g_vblankCountAfterDecode = g_allVblankCount;
 			if (g_abort)
 				break;
 			if (result < 0) {
@@ -112,12 +108,9 @@ void DecodeThreadEntry(void *arg)
 				break;
 			}
 			voBufSetPictureInfo(&voBuf, pic);
-			if (!g_doRestart && mpeg->frameCount == 0) {
+			if (!g_doRestart && mpeg->frameCount == 0)
 				memMakeDmaTag(mpeg->width > VO_MAX_WIDTH ? VO_MAX_WIDTH : mpeg->width,
 				    mpeg->height > VO_MAX_HEIGHT ? VO_MAX_HEIGHT : mpeg->height);
-				SetPictureInfo(&g_firstPictureInfo, pic);
-				dbgPrintPictureInfo(&g_firstPictureInfo);
-			}
 			/*
 			 * A resumed pass shows no picture before the one that was on screen (after it, in the
 			 * fast reverse; the slow reverse decodes only the pictures it picked). When that was an
@@ -177,10 +170,7 @@ void DecodeThreadEntry(void *arg)
 						start = 1;
 				} else if (g_movieStatus.state == MOVIE_STATE_PAUSE)
 					start = 1;
-				else if (g_movieStatus.state == MOVIE_STATE_FAST_FORWARD
-				    || g_movieStatus.state == MOVIE_STATE_FAST_REVERSE
-				    || g_movieStatus.state == MOVIE_STATE_SLOW_FORWARD
-				    || g_movieStatus.state == MOVIE_STATE_SLOW_REVERSE)
+				else if (MOVIE_STATE_IS_TRICK(g_movieStatus.state))
 					start = 1;
 				if (start) {
 					pthread_mutex_lock(&g_waitSendPicture_mutex);

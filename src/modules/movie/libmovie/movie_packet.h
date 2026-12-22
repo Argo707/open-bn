@@ -46,17 +46,11 @@ typedef struct {
 
 void packetInitMoviePacketInfo(MoviePacketInfo *f);
 void packetTermMoviePacketInfo(MoviePacketInfo *f);
-void packetInitPacketTable(MoviePacketInfo *f);
-void packetInitTmpPacketTable(MoviePacketInfo *f);
-void packetInitPacket(MoviePacket *p);
-void packetInitTmpPacket(MovieTmpPacket *p);
 void packetPreProcessForDemux(MoviePacketInfo *f);
 int packetPostProcessForDemux(MoviePacketInfo *f);
 void packetAddTmpPacket(MoviePacketInfo *f, int type, long long pos, int size, long long pts, long long dts);
 int packetCopyTmpTableToPacketTable(MoviePacketInfo *f);
 int packetGetCurrentVideoPacket(MoviePacketInfo *f, MoviePacket *out, volatile TimeStamp *ts);
-int packetGetIndex(MoviePacketInfo *f, long long pos);
-int packetGetRestartAudioPacket(MoviePacketInfo *f, MoviePacket *out, long long offset, long long pos);
-int packetGetRestartAudioPacket2(MoviePacketInfo *f, MoviePacket *out, long long pos);
+int packetFindNearestAudio(MoviePacketInfo *f, MoviePacket *out, long long pos);
 
 #endif

@@ -52,7 +52,7 @@ static inline int reconstruct(MpegDecoder *d)
 
 	if (!intra) {
 		if (d->motionType < MC_FIELD || d->motionType > MC_DMV) {
-			_Error1(d, "Invalid modion type -- ignored(%d)", d->motionType);
+			_Error1(d, "Invalid motion type -- ignored(%d)", d->motionType);
 			d->fault = 1;
 			return 0;
 		}
@@ -547,7 +547,6 @@ int _pictureData0(MpegDecoder *d)
 static int sliceA0(MpegDecoder *d)
 {
 	unsigned code;
-	int extension;
 
 	d->fault = 0;
 	_nextStartCode(d);
@@ -557,14 +556,14 @@ static int sliceA0(MpegDecoder *d)
 		return SLICE_ABORT;
 	}
 	_flushBuf(d, 32);
-	extension = _sliceB(d);
+	_sliceB(d);
 	d->mbIncrement = _mbAddressIncrement(d);
 	if (d->fault) {
 		_Error(d, "_sliceA0(): error happens");
 		return SLICE_ERROR;
 	}
-	/* The low byte of the start code is slice_vertical_position */
-	d->mbAddress = ((extension << 7) + (code & 255) - 1) * d->mbWidth + d->mbIncrement - 1;
+	/* The last byte of the start code is the row of the slice, from 1 (slice_vertical_position) */
+	d->mbAddress = (code - SLICE_START_CODE_MIN) * d->mbWidth + d->mbIncrement - 1;
 	d->resetDc = d->mbIncrement = 1;
 	d->pmv[0][0][0] = d->pmv[0][0][1] = d->pmv[1][0][0] = d->pmv[1][0][1] = 0;
 	d->pmv[0][1][0] = d->pmv[0][1][1] = d->pmv[1][1][0] = d->pmv[1][1][1] = 0;
@@ -601,7 +600,7 @@ static inline int skippedMacroblock(MpegDecoder *d)
 		d->fieldSelect[0][0] = d->fieldSelect[0][1] = d->pictureStructure == BOTTOM_FIELD;
 	}
 	if (d->pictureType == I_TYPE) {
-		_Error(d, "skiped macroblock in I picure is not allowed");
+		_Error(d, "skipped macroblock in I picture is not allowed");
 		ok = 0;
 	}
 	d->mbType &= ~MACROBLOCK_INTRA;
@@ -932,8 +931,8 @@ void _nextStartCode(MpegDecoder *d)
 		_flushBuf(d, 8);
 }
 
-/* Reads the rest of the slice header; returns its slice_vertical_position_extension, which is never read (0). */
-int _sliceB(MpegDecoder *d)
+/* Reads the slice header after its start code. */
+void _sliceB(MpegDecoder *d)
 {
 	d->quantizerScale = _nextBit(d, 5);
 	if (_nextBit(d, 1)) { /* intra_slice_flag */
@@ -941,7 +940,6 @@ int _sliceB(MpegDecoder *d)
 		_flushBuf(d, 7);  /* reserved_bits */
 		_extrainfo(d);
 	}
-	return 0;
 }
 
 /*
@@ -1156,7 +1154,7 @@ int _decPicture(MpegDecoder *d)
 		break;
 	default:
 		ref = d->refs[REFS_FRAME].target;
-		_Error(d, "unknown picture sutructure");
+		_Error(d, "unknown picture structure");
 		break;
 	}
 	result = _pictureData0(d);
@@ -1305,7 +1303,7 @@ static int checkImageSize(MpegDecoder *d, MpegRef *ref)
  * Copies the picture in the IPU format to the image, column of macroblocks by column. A field pair given an
  * image height is stored as two fields, the second imageSize half macroblocks after the first.
  */
-void _cpr8(MpegDecoder *d, MpegRef *ref)
+void _storeIpuImage(MpegDecoder *d, MpegRef *ref)
 {
 	unsigned char *src = ref->data, *base = d->image;
 	int srcPitch, dstPitch, qwc, fields, i, x;
@@ -1389,7 +1387,7 @@ void _dispRefImage(MpegDecoder *d, MpegRef *ref, int frame)
 		if (d->rgb)
 			_csc_storeRefImage(d, ref);
 		else
-			_cpr8(d, ref);
+			_storeIpuImage(d, ref);
 		outputReady(d);
 	}
 }
@@ -1432,7 +1430,7 @@ void _dispRefImageField(MpegDecoder *d, MpegRef *top, MpegRef *bottom, int frame
 		if (d->rgb)
 			_csc_storeRefImage(d, top);
 		else
-			_cpr8(d, top);
+			_storeIpuImage(d, top);
 		top->mbHeight >>= 1;
 		outputReady(d);
 	}

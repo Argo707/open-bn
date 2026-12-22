@@ -22,6 +22,11 @@
 #define H222_1_TYPE_E_STREAM 0xf8
 #define PROGRAM_STREAM_DIRECTORY 0xff
 
+/* PTS_DTS_flags */
+#define HAS_PTS 2
+#define HAS_PTS_DTS 3
+#define TIMESTAMP_PART_BITS 15 /* the bits of the second and of the third part of a time stamp */
+
 #define SEARCH_LIMIT 62500 /* the bytes searched for the first start code */
 
 /*
@@ -65,6 +70,7 @@ typedef unsigned long long StreamId;
 #define SUBPICTURE_STREAMS 32
 #define AUDIO_SUBSTREAMS 8
 
+#define PRIVATE_ID_BYTES 4 /* the bytes of the payload in the id of a private stream packet */
 #define PES_HEADER_FIXED_BYTES 3 /* the two flag bytes and PES_header_data_length */
 
 /* The id and mask of each sceMpegStrType */
@@ -171,7 +177,7 @@ int _id2type(int *type, int *channel, StreamId id)
 	return found;
 }
 
-/* A PES packet; start, size and header are bit positions in the stream. */
+/* A PES packet; start and header are bit positions in the stream, size is in bytes. */
 typedef struct {
 	StreamId id;
 	int length, scrambling;
@@ -180,7 +186,8 @@ typedef struct {
 } PesPacket;
 
 typedef struct {
-	unsigned scrExtension, scrLow, scrHigh; /* system_clock_reference: bits 31..0 in scrLow, bit 32 in scrHigh */
+	unsigned long long scr; /* system_clock_reference_base */
+	unsigned scrExtension;
 	int systemHeader;
 	PesPacket packet;
 } Pack;
@@ -294,22 +301,29 @@ sceMpegStrCallback sceMpegAddStrCallback(sceMpeg *mpeg, int type, int channel, s
 	return previous;
 }
 
+/* Reads a 33-bit time stamp, split in three parts each followed by a marker bit. */
+static unsigned long long readTimestamp(SysBit *bits)
+{
+	unsigned long long value;
+
+	value = _sysbitGet(bits, 3);
+	_sysbitMarker(bits);
+	value = value << TIMESTAMP_PART_BITS | _sysbitGet(bits, TIMESTAMP_PART_BITS);
+	_sysbitMarker(bits);
+	value = value << TIMESTAMP_PART_BITS | _sysbitGet(bits, TIMESTAMP_PART_BITS);
+	_sysbitMarker(bits);
+	return value;
+}
+
 int _pack_header(SysBit *bits, Pack *pack)
 {
-	unsigned hi, mid, lo, stuffing, i;
+	unsigned stuffing, i;
 
 	_sysbitGet(bits, 34); /* pack_start_code, '01' */
-	hi = _sysbitGet(bits, 3);
-	_sysbitMarker(bits);
-	mid = _sysbitGet(bits, 15);
-	_sysbitMarker(bits);
-	lo = _sysbitGet(bits, 15);
-	_sysbitMarker(bits);
+	pack->scr = readTimestamp(bits);
 	pack->scrExtension = _sysbitGet(bits, 9);
 	_sysbitGet(bits, 30); /* marker_bit, program_mux_rate, two marker_bits, reserved */
 	stuffing = _sysbitGet(bits, 3);
-	pack->scrLow = (hi << 30) | (mid << 15) | lo;
-	pack->scrHigh = (hi >> 2) & 1;
 	for (i = 0; i < stuffing; i++)
 		_sysbitGet(bits, 8);
 	if (_sysbitNext(bits, 32) == SYSTEM_HEADER_START_CODE) {
@@ -358,27 +372,13 @@ int _PES_packet(MpegDecoder *d, SysBit *bits, PesPacket *packet)
 		extension = _sysbitGet(bits, 1);
 		headerLength = _sysbitGet(bits, 8);
 		start = bits->position;
-		if (timestamps & 2) {
-			unsigned hi, mid, lo;
+		if (timestamps & HAS_PTS) {
 			_sysbitGet(bits, 4); /* '0010' or '0011' */
-			hi = _sysbitGet(bits, 3);
-			_sysbitMarker(bits);
-			mid = _sysbitGet(bits, 15);
-			_sysbitMarker(bits);
-			lo = _sysbitGet(bits, 15);
-			_sysbitMarker(bits);
-			packet->pts = ((unsigned long long)((hi >> 2) & 1) << 32) | ((hi << 30) | (mid << 15) | lo);
+			packet->pts = readTimestamp(bits);
 		}
-		if (timestamps == 3) {
-			unsigned hi, mid, lo;
+		if (timestamps == HAS_PTS_DTS) {
 			_sysbitGet(bits, 4); /* '0001' */
-			hi = _sysbitGet(bits, 3);
-			_sysbitMarker(bits);
-			mid = _sysbitGet(bits, 15);
-			_sysbitMarker(bits);
-			lo = _sysbitGet(bits, 15);
-			_sysbitMarker(bits);
-			packet->dts = ((unsigned long long)((hi >> 2) & 1) << 32) | ((hi << 30) | (mid << 15) | lo);
+			packet->dts = readTimestamp(bits);
 		}
 		if (escr == 1)
 			_sysbitGet(bits, 48);
@@ -418,8 +418,8 @@ int _PES_packet(MpegDecoder *d, SysBit *bits, PesPacket *packet)
 		packet->size = payload = packet->length - headerLength - PES_HEADER_FIXED_BYTES;
 		packet->start = bits->position;
 		if (packet->id == PACKET_ID(PRIVATE_STREAM_1)) {
-			packet->id |= _sysbitGet(bits, 32);
-			payload -= 4;
+			packet->id |= _sysbitGet(bits, PRIVATE_ID_BYTES * 8);
+			payload -= PRIVATE_ID_BYTES;
 		}
 		if (payload)
 			_sysbitJump(bits, payload);
@@ -429,8 +429,8 @@ int _PES_packet(MpegDecoder *d, SysBit *bits, PesPacket *packet)
 	    || packet->id == PACKET_ID(H222_1_TYPE_E_STREAM)) {
 		len = packet->length;
 		if (packet->id == PACKET_ID(PRIVATE_STREAM_2)) {
-			packet->id |= _sysbitGet(bits, 32);
-			len -= 4;
+			packet->id |= _sysbitGet(bits, PRIVATE_ID_BYTES * 8);
+			len -= PRIVATE_ID_BYTES;
 		}
 		if (len)
 			_sysbitJump(bits, len);

@@ -5,12 +5,11 @@
 
 #include "movie_data.h"
 #include "movie_callbacks.h"
-#include "movie_debug.h"
 #include <string.h>
 
 #define PSS_AUDIO_SUBHEADER 4 /* in front of the data of each audio packet */
 
-static void scanFirstSequence(unsigned char *data, int size, long long pos);
+static void scanFirstSequence(unsigned char *data, int size);
 
 /*
  * Takes a video packet: into the scan buffer in the fast modes and while searching backwards,
@@ -20,79 +19,64 @@ static void scanFirstSequence(unsigned char *data, int size, long long pos);
 int videoCallback(sceMpeg *mpeg, sceMpegCbDataStr *str, void *arg)
 {
 	ReadBuf *b = arg;
-	unsigned char *p0, *h0;
-	int hn0;
-	unsigned char *h1;
-	int hn1, n0;
-	unsigned char *p1, *src;
-	int n1, first, second, copied = 0, firstIndex = 0, len;
+	RingSpan packet, space;
+	unsigned char *header = 0, *src = str->data;
+	int copied = 0, firstIndex = 0, len = str->len;
+	int scan = g_movieStatus.state == MOVIE_STATE_FAST_FORWARD || READING_BACKWARDS();
+	int putHeader = !scan && g_doRestart && !g_putSeqHead;
 	long long pos = readBufGetFilePos(b, str->header - b->data);
 
 	if (!g_firstDemuxStartPosIsSet) {
 		g_firstDemuxStartPos = str->header - b->data;
 		g_firstDemuxStartPosIsSet = 1;
 	}
-	src = str->data;
-	len = str->len;
 	if (g_stepBackStatus == STEPBACK_DECODE) {
 		/* Only the bytes of the range */
 		if (pos == g_fileRange.start) {
 			firstIndex = g_fileRange.firstIndex;
 			src += g_fileRange.firstOffset;
-			if ((int)src > (int)(b->data + b->size))
-				src -= b->size;
 			len -= g_fileRange.firstOffset;
 		} else if (pos == g_fileRange.last)
 			len = g_fileRange.lastLength;
 	}
 	if (len <= 0)
 		return 1;
-	first = b->data + b->size - src;
-	if (len < first)
-		first = len;
-	second = len - first;
-	if (g_movieStatus.state == MOVIE_STATE_FAST_FORWARD || g_movieStatus.state == MOVIE_STATE_FAST_REVERSE
-	    || g_stepBackStatus == STEPBACK_SCAN) {
-		n0 = scanBufBeginPut(&g_scanBuf, &p0);
-		p1 = 0;
-		n1 = 0;
-		copied = copy2area(p0, n0, p1, n1, src, first, b->data, second);
+	ringMakeSpan(&packet, b->data, b->size, src, len);
+	if (scan) {
+		space.firstSize = scanBufBeginPut(&g_scanBuf, &space.first);
+		space.second = 0;
+		space.secondSize = 0;
+		copied = ringCopySpan(&space, &packet);
 		scanBufEndPut(&g_scanBuf, copied);
-	} else if (g_doRestart && !g_putSeqHead && first + second > 0) {
-		int size = g_firstSeqHeadSize;
-		unsigned char *header = g_firstSeqHead;
-		videoDecBeginPut(&videoDec, &h0, &hn0, &h1, &hn1);
-		if (hn0 + hn1 >= first + second + size) {
-			int sent = copy2area(h0, hn0, h1, hn1, header, size, 0, 0);
-			videoDecEndPut(&videoDec, sent);
-			videoDecBeginPut(&videoDec, &p0, &n0, &p1, &n1);
-			copied = copy2area(p0, n0, p1, n1, src, first, b->data, second);
+	} else {
+		videoDecBeginPut(&videoDec, &space);
+		if (putHeader && RING_SPAN_SIZE(&space) >= len + g_firstSeqHeadSize) {
+			header = space.first;
+			videoDecEndPut(&videoDec, ringCopyData(&space, g_firstSeqHead, g_firstSeqHeadSize));
+			videoDecBeginPut(&videoDec, &space);
+		}
+		if (!putHeader || header) {
+			copied = ringCopySpan(&space, &packet);
 			videoDecEndPut(&videoDec, copied);
 		}
-	} else {
-		videoDecBeginPut(&videoDec, &p0, &n0, &p1, &n1);
-		copied = copy2area(p0, n0, p1, n1, src, first, b->data, second);
-		videoDecEndPut(&videoDec, copied);
 	}
 	if (copied > 0) {
-		if (g_movieStatus.state == MOVIE_STATE_FAST_FORWARD || g_movieStatus.state == MOVIE_STATE_FAST_REVERSE
-		    || g_stepBackStatus == STEPBACK_SCAN) {
-			scanBufPutTs(&g_scanBuf, str->pts, str->dts, p0, copied, pos,
-			    str->data - str->header + str->len, firstIndex);
-		} else {
-			if (g_doRestart && !g_putSeqHead) {
-				videoDecPutTs(&videoDec, str->pts, str->dts, h0, g_firstSeqHeadSize, pos,
-				    str->data - str->header + str->len, 0);
+		int packetSize = str->data - str->header + str->len;
+		if (scan)
+			scanBufPutTs(&g_scanBuf, str->pts, str->dts, space.first, copied, pos, packetSize, firstIndex);
+		else {
+			if (putHeader) {
+				videoDecPutTs(&videoDec, str->pts, str->dts, header, g_firstSeqHeadSize, pos,
+				    packetSize, 0);
 				g_putSeqHead = 1;
 			}
-			videoDecPutTs(&videoDec, str->pts, str->dts, p0, copied, pos,
-			    str->data - str->header + str->len, firstIndex);
+			videoDecPutTs(&videoDec, str->pts, str->dts, space.first, copied, pos, packetSize, firstIndex);
 		}
 		packetAddTmpPacket(&g_moviePacketInfo, PACKET_VIDEO, pos, copied, str->pts, str->dts);
-		if (g_movieStatus.state == MOVIE_STATE_PLAY && !g_firstSeqHeadIsScaned) {
-			int head = copied < n0 ? copied : n0;
-			scanFirstSequence(p0, head, pos);
-			scanFirstSequence(p1, copied - head, pos + head);
+		if (g_movieStatus.state == MOVIE_STATE_PLAY && !g_firstSeqHeadIsScanned) {
+			int head = copied < space.firstSize ? copied : space.firstSize;
+			scanFirstSequence(space.first, head);
+			scanFirstSequence(space.second, copied - head);
 		}
 	}
 	if (!copied)
@@ -108,20 +92,13 @@ int pcmCallback(sceMpeg *mpeg, sceMpegCbDataStr *str, void *arg)
 {
 	MovieRestart *r = &g_movieRestart;
 	ReadBuf *b = arg;
-	unsigned char *p0, *p1, *src = 0, *tail = 0;
-	int n0, n1, first = 0, second = 0, skip = 0, len = 0, size, ok;
+	unsigned char *src = 0;
+	int skip = 0, len = str->len, size, ok;
 	long long pos;
-	int play = 1;
+	int play = !MOVIE_STATE_IS_TRICK(g_movieStatus.state);
 
-	if (g_movieStatus.state == MOVIE_STATE_FAST_FORWARD || g_movieStatus.state == MOVIE_STATE_FAST_REVERSE
-	    || g_movieStatus.state == MOVIE_STATE_SLOW_FORWARD || g_movieStatus.state == MOVIE_STATE_SLOW_REVERSE)
-		play = 0;
 	if (str->len <= (audioDec.type == AUDIO_TYPE_PSS ? PSS_AUDIO_SUBHEADER : 0))
 		return 1;
-	p0 = 0;
-	p1 = 0;
-	n0 = 0;
-	n1 = 0;
 	pthread_mutex_lock(&r->lock);
 	pos = readBufGetFilePos(b, str->header - b->data);
 	if (!g_doRestart && !r->hasFirstAudio) {
@@ -132,17 +109,7 @@ int pcmCallback(sceMpeg *mpeg, sceMpegCbDataStr *str, void *arg)
 		pthread_mutex_unlock(&r->lock);
 		return 1;
 	}
-	if (audioDec.type == AUDIO_TYPE_MPEG) {
-		src = str->data;
-		tail = b->data;
-		len = str->len;
-		if (src >= b->data + b->size)
-			src -= b->size;
-		first = b->data + b->size - src;
-		if (len < first)
-			first = len;
-		second = len - first;
-	} else if (audioDec.type == AUDIO_TYPE_PSS) {
+	if (audioDec.type == AUDIO_TYPE_PSS) {
 		src = str->data + PSS_AUDIO_SUBHEADER;
 		if (src >= b->data + b->size)
 			src -= b->size;
@@ -167,30 +134,25 @@ int pcmCallback(sceMpeg *mpeg, sceMpegCbDataStr *str, void *arg)
 				src += skip;
 				size -= skip;
 				skip = 0;
-				if (src >= b->data + b->size)
-					src -= b->size;
 			} else {
 				size = 0;
 				skip -= len;
 			}
 		}
-		tail = b->data;
-		first = b->data + b->size - src;
-		if (size < first)
-			first = size;
-		second = size - first;
 	}
 	ok = 1;
 	if (play) {
 		int copied = 0;
 		if (audioDec.type == AUDIO_TYPE_PSS) {
+			RingSpan packet, space;
+			ringMakeSpan(&packet, b->data, b->size, src, size);
 			if (audioDec.header.channels == PSS_AUDIO_MONO) {
-				audioDecBeginPutMono(&audioDec, &p0, &n0, &p1, &n1);
-				copied = copy2area(p0, n0, p1, n1, src, first, tail, second);
+				audioDecBeginPutMono(&audioDec, &space);
+				copied = ringCopySpan(&space, &packet);
 				audioDecEndPutMono(&audioDec, copied);
 			} else if (audioDec.header.channels == PSS_AUDIO_STEREO) {
-				audioDecBeginPut(&audioDec, &p0, &n0, &p1, &n1);
-				copied = copy2area(p0, n0, p1, n1, src, first, tail, second);
+				audioDecBeginPut(&audioDec, &space);
+				copied = ringCopySpan(&space, &packet);
 				audioDecEndPut(&audioDec, copied);
 			}
 		}
@@ -207,37 +169,16 @@ int pcmCallback(sceMpeg *mpeg, sceMpegCbDataStr *str, void *arg)
 	return ok;
 }
 
-/* Copies the two parts s0, s1 into the two parts d0, d1; returns the bytes copied, 0 when they do not fit. */
-int copy2area(unsigned char *d0, int dn0, unsigned char *d1, int dn1, unsigned char *s0, int sn0, unsigned char *s1,
-    int sn1)
-{
-	if (dn0 + dn1 < sn0 + sn1)
-		return 0;
-	if (sn0 >= dn0) {
-		memcpy(d0, s0, dn0);
-		memcpy(d1, s0 + dn0, sn0 - dn0);
-		memcpy(d1 + sn0 - dn0, s1, sn1);
-	} else if (sn1 >= dn0 - sn0) {
-		memcpy(d0, s0, sn0);
-		memcpy(d0 + sn0, s1, dn0 - sn0);
-		memcpy(d1, s1 + dn0 - sn0, sn1 - (dn0 - sn0));
-	} else {
-		memcpy(d0, s0, sn0);
-		memcpy(d0 + sn0, s1, sn1);
-	}
-	return sn0 + sn1;
-}
-
 /*
  * Saves the first sequence header of the movie, from its start code to the next picture, sequence,
  * sequence end or GOP start code (its extensions are kept with it).
  */
-static void scanFirstSequence(unsigned char *data, int size, long long pos)
+static void scanFirstSequence(unsigned char *data, int size)
 {
 	unsigned char *p, *src = 0;
-	int start, end, n = 0, i;
+	int start, end, n = 0;
 
-	if (g_firstSeqHeadIsScaned || !size)
+	if (g_firstSeqHeadIsScanned || !size)
 		return;
 	start = -1;
 	end = -1;
@@ -257,7 +198,6 @@ static void scanFirstSequence(unsigned char *data, int size, long long pos)
 		}
 	}
 	if (start >= 0) {
-		g_firstSeqHeadFilePos = pos + start;
 		src = data + start;
 		n = end >= 0 ? end - start : size - start;
 	} else if (g_firstSeqHeadStartIsFound) {
@@ -272,11 +212,8 @@ static void scanFirstSequence(unsigned char *data, int size, long long pos)
 			memcpy(g_firstSeqHead + g_firstSeqHeadSize, src, n);
 			g_firstSeqHeadSize += n;
 		} else
-			g_firstSeqHeadIsScaned = 1;
+			g_firstSeqHeadIsScanned = 1;
 	}
-	if (end >= 0) {
-		g_firstSeqHeadIsScaned = 1;
-		for (i = 0; i < 8; i++)
-			DPRINTF(("%02x ", g_firstSeqHead[i]));
-	}
+	if (end >= 0)
+		g_firstSeqHeadIsScanned = 1;
 }

@@ -4,7 +4,6 @@
  */
 
 #include "movie_data.h"
-#include "movie_debug.h"
 #include <unistd.h>
 
 #define MIN(a, b) ((a)<(b)?(a):(b))
@@ -43,7 +42,6 @@ int viBufCreate(ViBuf *b, unsigned char *data, void *tag, int count, TimeStamp *
 	b->tsSize = tsSize;
 	pthread_mutex_init(&b->lock, 0);
 	viBufReset(b);
-	b->total = 0;
 	return 1;
 }
 
@@ -75,26 +73,14 @@ void viBufGetVideoTimeStamp(ViBuf *b, volatile TimeStamp *ts)
 	*(TimeStamp *)ts = b->videoTime;
 }
 
-void viBufBeginPut(ViBuf *b, unsigned char **p0, int *n0, unsigned char **p1, int *n1)
+void viBufBeginPut(ViBuf *b, RingSpan *span)
 {
-	int pos, len, freeBytes;
+	int pos, freeBytes;
 
 	pthread_mutex_lock(&b->lock);
 	pos = ((b->dmaStart + b->dmaCount) * VIBUF_BLOCK + b->pendingBytes);
 	freeBytes = (b->count - VIBUF_FREE_BLOCKS - b->dmaCount) * VIBUF_BLOCK;
-	pos %= b->size;
-	len = freeBytes - b->pendingBytes;
-	if (len <= b->size - pos) {
-		*p0 = b->data + pos;
-		*n0 = len;
-		*p1 = 0;
-		*n1 = 0;
-	} else {
-		*p0 = b->data + pos;
-		*n0 = b->size - pos;
-		*p1 = b->data;
-		*n1 = len - (b->size - pos);
-	}
+	ringMakeSpan(span, b->data, b->size, b->data + pos % b->size, freeBytes - b->pendingBytes);
 	pthread_mutex_unlock(&b->lock);
 }
 
@@ -102,7 +88,6 @@ void viBufEndPut(ViBuf *b, int len)
 {
 	pthread_mutex_lock(&b->lock);
 	b->pendingBytes += len;
-	b->total += len;
 	pthread_mutex_unlock(&b->lock);
 }
 
@@ -115,7 +100,7 @@ int viBufAddDMA(ViBuf *b)
 	struct ps2_packet packet;
 	struct ps2_pstop stop;
 	unsigned char *p, *end;
-	int used, add, frames, limit, next;
+	int used, add, enough, limit, next;
 
 	pthread_mutex_lock(&b->lock);
 	if (!b->active) {
@@ -135,26 +120,8 @@ int viBufAddDMA(ViBuf *b)
 	b->dmaCount -= used;
 	next = (b->dmaStart + b->dmaCount) % b->count;
 	add = b->pendingBytes / VIBUF_BLOCK;
-	frames = voBufCount(&voBuf);
-	if (voBuf.size < VO_BUF_SIZE) {
-		if (frames == 0)
-			limit = DMA_QUEUE_SHORT;
-		else if (frames == 1)
-			limit = DMA_QUEUE_SHORT;
-		else
-			limit = DMA_QUEUE_LONG;
-	} else {
-		if (frames == 0)
-			limit = DMA_QUEUE_SHORT;
-		else if (frames == 1)
-			limit = DMA_QUEUE_SHORT;
-		else if (frames == 2)
-			limit = DMA_QUEUE_SHORT;
-		else if (frames == 3)
-			limit = DMA_QUEUE_LONG;
-		else
-			limit = DMA_QUEUE_LONG;
-	}
+	enough = voBuf.size < VO_BUF_SIZE ? 2 : 3; /* pictures decoded ahead */
+	limit = voBufCount(&voBuf) < enough ? DMA_QUEUE_SHORT : DMA_QUEUE_LONG;
 	if (b->dmaCount + add < limit)
 		limit = b->dmaCount + add;
 	add = limit - b->dmaCount;
@@ -251,16 +218,6 @@ int viBufDelete(ViBuf *b)
 	ioctl(ps2ipu_fd, PS2IOC_SENDSTOP, &stop);
 	pthread_mutex_destroy(&b->lock);
 	return 1;
-}
-
-int viBufIsActive(ViBuf *b)
-{
-	int active;
-
-	pthread_mutex_lock(&b->lock);
-	active = b->active;
-	pthread_mutex_unlock(&b->lock);
-	return active;
 }
 
 int viBufCount(ViBuf *b)
@@ -376,10 +333,6 @@ int viBufGetTs(ViBuf *b, volatile TimeStamp *ts)
 			ts->filePos = b->timestamps[k].filePos;
 			ts->index = b->timestamps[k].index;
 			ts->firstIndex = b->timestamps[k].firstIndex;
-			if ((g_movieStatus.state == MOVIE_STATE_FAST_FORWARD
-			        || g_movieStatus.state == MOVIE_STATE_FAST_REVERSE)
-			    && ts->filePos < 0)
-				dbgPrintTimeStampBuf(b->timestamps, b->tsSize, b->tsCount, b->tsPut);
 			start = (b->tsPut - b->tsCount + b->tsSize) % b->tsSize;
 			n = (k - start + 1 + b->tsSize) % b->tsSize;
 			for (j = 0; j < n; j++)
@@ -388,9 +341,6 @@ int viBufGetTs(ViBuf *b, volatile TimeStamp *ts)
 			found = 1;
 		}
 	}
-	if ((g_movieStatus.state == MOVIE_STATE_FAST_FORWARD || g_movieStatus.state == MOVIE_STATE_FAST_REVERSE)
-	    && ts->filePos < 0)
-		dbgPrintTimeStampBuf(b->timestamps, b->tsSize, b->tsCount, b->tsPut);
 	pthread_mutex_unlock(&b->lock);
 	viBufRestartDMA(b);
 	return 1;
@@ -398,7 +348,7 @@ int viBufGetTs(ViBuf *b, volatile TimeStamp *ts)
 
 int viBufMinCount(ViBuf *b)
 {
-	if (g_movieStatus.state >= MOVIE_STATE_FAST_FORWARD && g_movieStatus.state <= MOVIE_STATE_SLOW_REVERSE)
+	if (MOVIE_STATE_IS_TRICK(g_movieStatus.state))
 		return VIBUF_MIN_TRICK;
 	return VIBUF_MIN_PLAY;
 }

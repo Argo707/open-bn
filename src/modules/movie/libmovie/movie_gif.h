@@ -1,6 +1,6 @@
 /*
- * Builders for the GS packets of the player: quadwords that hold a DMA tag, a VIF DIRECT code,
- * a GIF tag or an A+D register write, and the screen coordinates the packets use.
+ * Builders for the GS packets of the player: quadwords that hold a VIF DIRECT code, a GIF tag
+ * or an A+D register write, and the screen coordinates the packets use.
  */
 
 #ifndef MOVIE_GIF_H
@@ -78,7 +78,6 @@ typedef struct {
 /* Each DIRECT, GIF tag or A+D register write occupies one quadword. */
 #define CLEAR_QW(q) ((q)->quad = 0)
 #define DIRECT(q, count) { CLEAR_QW(q); (q)->word[3] = PS2_VIF_SET_CODE(count, 0, PS2_VIF_DIRECT, 0); }
-#define DMA_TAG(tag, q, id, count) { CLEAR_QW(q); tag = (q); tag->word[0] = DMA_TAG_ID(id); tag->half[0] = (count); }
 #define SET_AD(q, data, addr) { CLEAR_QW(q); (q)->reg[0] = (data); (q)->reg[1] = (addr); }
 #define AD_HEADER(tag, q, count, last) { \
  CLEAR_QW(q); tag = (q); \

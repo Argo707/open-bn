@@ -29,7 +29,6 @@ typedef struct {
 	unsigned char data[SCAN_BYTES], temp[SCAN_BYTES];
 	int size;
 	volatile int count; /* bytes in data */
-	volatile long long total; /* bytes ever put */
 	volatile long long processed; /* bytes sent to the video ring */
 	volatile int hasData, scanned;
 	volatile int current; /* bytes of the selected pictures */
@@ -47,7 +46,7 @@ typedef struct {
 /* PickEntry.order of a picture that is not decoded. */
 enum {
 	PICK_NOT_DECODED = -1,
-	/* The newest reference picture and those after it, after a B-picture was shown (pickBufOrderResersely) */
+	/* The newest reference picture and those after it, after a B-picture was shown (pickBufOrderReversely) */
 	PICK_NO_REFERENCE = -2
 };
 
@@ -105,8 +104,8 @@ int scanBufSendDataToViBuf(ScanBuf *b);
 int scanBufPutTs(ScanBuf *b, long long pts, long long dts, unsigned char *ptr, int len, long long filePos,
     int packetSize, int firstIndex);
 void pickBufClear(PickBuf *b);
-int pickBufAddResersely(PickBuf *b, ScanBuf *scan);
-int pickBufOrderResersely(PickBuf *b, int *haveRef);
+int pickBufAddReversely(PickBuf *b, ScanBuf *scan);
+int pickBufOrderReversely(PickBuf *b, int *haveRef);
 int pickBufGetFileRangeForOneTargetPicture(PickBuf *b, FileRange *range, int index);
 void pickBufMakeTargetIndexList(PickBuf *b);
 void pickBufUpdateDecodeTarget(PickBuf *b);

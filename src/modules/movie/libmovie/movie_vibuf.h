@@ -7,6 +7,7 @@
 #define MOVIE_VIBUF_H
 
 #include <pthread.h>
+#include "movie_ring.h"
 #include "ipu.h"
 
 #define VIBUF_BLOCK 2048 /* the DMA unit */
@@ -33,7 +34,6 @@ typedef struct {
 	IpuDmaEnv dma; /* the DMA state saved while the transfer is stopped */
 	pthread_mutex_t lock;
 	int active; /* the DMA is not stopped */
-	long long total; /* bytes ever put */
 	volatile TimeStamp *timestamps; /* a ring of tsSize, tsCount of them from tsPut back */
 	int tsSize, tsCount, tsPut;
 	TimeStamp videoTime; /* of the data the decoder took last */
@@ -44,13 +44,12 @@ int viBufCreate(ViBuf *b, unsigned char *data, void *tag, int count, TimeStamp *
 int viBufReset(ViBuf *b);
 void viBufSetVideoTimeStamp(ViBuf *b, volatile TimeStamp *ts);
 void viBufGetVideoTimeStamp(ViBuf *b, volatile TimeStamp *ts);
-void viBufBeginPut(ViBuf *b, unsigned char **p0, int *n0, unsigned char **p1, int *n1);
+void viBufBeginPut(ViBuf *b, RingSpan *span);
 void viBufEndPut(ViBuf *b, int len);
 int viBufAddDMA(ViBuf *b);
 int viBufStopDMA(ViBuf *b);
 int viBufRestartDMA(ViBuf *b);
 int viBufDelete(ViBuf *b);
-int viBufIsActive(ViBuf *b);
 int viBufCount(ViBuf *b);
 void viBufFlush(ViBuf *b);
 int viBufModifyPts(ViBuf *b, volatile TimeStamp *ts);

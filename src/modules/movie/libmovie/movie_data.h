@@ -36,9 +36,7 @@
  * screen (g_mainTh_waitAtFinalPicture); only a pause request is taken then, and it ends the hold.
  */
 
-/* The frames each picture is held in the slow modes, and in the step modes */
-#define SLOW_RATE 5
-#define STEP_RATE 30
+#define SLOW_RATE 5 /* the frames each picture is held in the slow modes */
 
 #define MPEG_WORK_SIZE 0x17c300 /* the work area of the sceMpeg decoder */
 #define SEQ_HEADER_SIZE 1024 /* the most of the first sequence header that is saved */
@@ -70,10 +68,8 @@ enum {
 /* The display state of the main thread. */
 typedef struct {
 	int elapsedVblanks; /* since the display started */
-	int lastReadIndex; /* the output slot shown last */
 	int framesDisplayed; /* pictures shown */
 	int advanceRead; /* release the slot shown at the end of the frame */
-	int lastDisplayVblank; /* elapsedVblanks when the last picture was shown */
 } MainThreadAttr;
 
 extern int g_mpegInited; /* sceMpegInit succeeded */
@@ -86,11 +82,10 @@ extern int g_mainTh_startRestartMovie, g_mainTh_startSendPicture, g_mainTh_finis
 extern int g_mainTh_isAtEndOfPlay, g_mainTh_waitAtFinalPicture, g_mainTh_canFinishRestartMovie,
     g_mainTh_finishRestartMovie;
 /* In the read thread */
-extern int g_readTh_exist, g_readTh_returned, g_readTh_canStartDecode;
+extern int g_readTh_returned, g_readTh_canStartDecode;
 /* In the decode thread */
-extern int g_decTh_exist, g_decTh_start, g_decTh_returned, g_decTh_startSendPicture, g_decTh_putAllPicture;
+extern int g_decTh_start, g_decTh_returned, g_decTh_startSendPicture, g_decTh_putAllPicture;
 
-extern int g_slowRate; /* the frames each picture is held in the slow and step modes */
 extern int g_doSendPacket; /* movieUpdateStatus returns the DMA chains */
 extern int g_doRestart; /* the pass resumes from g_movieRestart */
 extern int g_canSetNextMode; /* a request is taken */
@@ -100,7 +95,7 @@ extern int g_makePausePicture; /* PAUSE_PICTURE_* */
 extern int g_isAtHeadPicture, g_isAtTailPicture; /* the first (the last) picture of the movie is on screen */
 
 /* A thread is waiting on the condition of the same name */
-extern int g_waitRead, g_waitDecodeThreadStart, g_waitDecode, g_waitSendPicture;
+extern int g_waitDecodeThreadStart, g_waitDecode, g_waitSendPicture;
 extern int g_sleepSendToIpu; /* the decoder sleeps waiting for video data */
 
 extern void *(*g_dmaMemAllocCallback)(int, unsigned *);
@@ -110,11 +105,10 @@ extern MovieStatus g_movieStatus;
 extern MovieRestart g_movieRestart;
 extern MoviePacketInfo g_moviePacketInfo;
 /*
- * The first and the last picture of the movie once a pass has reached them, the first picture
- * decoded, the picture on screen and its I-picture, the first picture shown in the pass
+ * The first and the last picture of the movie once a pass has reached them, the picture on screen
+ * and its I-picture, the first picture shown in the pass
  */
-extern PictureInfo g_headPictureInfo, g_tailPictureInfo, g_firstPictureInfo, g_dispPicInfo, g_ipicInfo,
-    g_firstDispPicInfo;
+extern PictureInfo g_headPictureInfo, g_tailPictureInfo, g_dispPicInfo, g_ipicInfo, g_firstDispPicInfo;
 
 /*
  * The offset of the first video packet from the start of the stream (taken in the read ring of the
@@ -122,11 +116,8 @@ extern PictureInfo g_headPictureInfo, g_tailPictureInfo, g_firstPictureInfo, g_d
  */
 extern int g_firstDemuxStartPosIsSet, g_firstDemuxStartPos;
 /* The first sequence header, which a resumed pass puts in front of its video */
-extern int g_firstSeqHeadIsScaned, g_firstSeqHeadStartIsFound, g_firstSeqHeadSize;
-extern long long g_firstSeqHeadFilePos;
+extern int g_firstSeqHeadIsScanned, g_firstSeqHeadStartIsFound, g_firstSeqHeadSize;
 
-/* The calls of movieUpdateStatus, and their count around the last sceMpegGetPicture */
-extern int g_allVblankCount, g_vblankCountBeforeDecode, g_vblankCountAfterDecode;
 extern pthread_t g_decodeThread, g_readThread;
 extern pthread_mutex_t g_waitRead_mutex;
 extern pthread_cond_t g_waitRead_cond;
@@ -158,6 +149,8 @@ extern VoBuf voBuf;
 /* The slow reverse */
 extern PickBuf g_pickBuf;
 extern int g_stepBackStatus; /* STEPBACK_* */
+/* The file is read backwards, and scanned for its pictures */
+#define READING_BACKWARDS() (g_movieStatus.state == MOVIE_STATE_FAST_REVERSE || g_stepBackStatus == STEPBACK_SCAN)
 /* The oldest picture shown: the search looks before it */
 extern long long g_prevDispPacketFilePos;
 extern unsigned g_prevDispPictureCount;
@@ -176,6 +169,5 @@ void InitMovieStatus(MovieStatus *status, StrFile *f, MovieSpec *spec);
 void SetLapsedTime(MovieStatus *status, long long time);
 void CleanPictureInfo(PictureInfo *p);
 void SetPictureInfo(PictureInfo *p, PictureInfo *src);
-void dbgPrintPictureInfo(PictureInfo *p);
 
 #endif

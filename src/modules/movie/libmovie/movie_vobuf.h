@@ -48,7 +48,6 @@ typedef struct {
 	PictureInfo lastIntra;
 } VoBuf;
 
-void voBufClean(VoBuf *buf);
 void voBufCreate(VoBuf *buf, void **data, int size);
 void voBufDelete(VoBuf *buf);
 int voBufCount(VoBuf *buf);

@@ -8,15 +8,9 @@
 #include "lib/scepfsd.h"
 #include <string.h>
 
-/* Resets the whole state of the player. */
-void CleanData(void)
+/* Clears the state of a pass: the progress of its threads, the requests and the waits. */
+static void resetPass(void)
 {
-	g_mpegInited = 0;
-	g_dmaMemAllocCallback = 0;
-	g_dmaMemFreeCallback = 0;
-	g_play = 0;
-	g_abort = 0;
-	g_abortRead = 0;
 	g_mainTh_startRestartMovie = 0;
 	g_mainTh_startSendPicture = 0;
 	g_mainTh_finishSendPicture = 0;
@@ -25,40 +19,18 @@ void CleanData(void)
 	g_mainTh_canFinishRestartMovie = 0;
 	g_mainTh_finishRestartMovie = 0;
 	memset(&g_mainThAttr, 0, sizeof(g_mainThAttr));
-	g_readTh_exist = 0;
 	g_readTh_returned = 0;
 	g_readTh_canStartDecode = 0;
-	g_decTh_exist = 0;
 	g_decTh_start = 0;
 	g_decTh_returned = 0;
 	g_decTh_startSendPicture = 0;
 	g_decTh_putAllPicture = 0;
-	memset(&g_movieSpec, 0, sizeof(g_movieSpec));
-	memset(&g_movieStatus, 0, sizeof(g_movieStatus));
-	g_doSendPacket = 0;
-	g_doRestart = 0;
-	g_isAtHeadPicture = 0;
-	g_isAtTailPicture = 0;
+	g_abort = 0;
+	g_abortRead = 0;
 	g_canSetNextMode = 0;
 	g_nextMode = 0;
 	g_putSeqHead = 0;
 	g_makePausePicture = PAUSE_PICTURE_NONE;
-	memset(&g_movieRestart, 0, sizeof(g_movieRestart));
-	memset(&g_moviePacketInfo, 0, sizeof(g_moviePacketInfo));
-	memset(&g_firstPictureInfo, 0, sizeof(g_firstPictureInfo));
-	memset(&g_dispPicInfo, 0, sizeof(g_dispPicInfo));
-	memset(&g_ipicInfo, 0, sizeof(g_ipicInfo));
-	memset(&g_firstDispPicInfo, 0, sizeof(g_firstDispPicInfo));
-	g_firstDemuxStartPosIsSet = 0;
-	g_firstDemuxStartPos = 0;
-	g_firstSeqHeadIsScaned = 0;
-	g_firstSeqHeadStartIsFound = 0;
-	g_firstSeqHeadSize = 0;
-	g_firstSeqHeadFilePos = 0;
-	g_allVblankCount = 0;
-	g_vblankCountBeforeDecode = 0;
-	g_vblankCountAfterDecode = 0;
-	g_waitRead = 0;
 	pthread_mutex_init(&g_waitRead_mutex, 0);
 	pthread_cond_init(&g_waitRead_cond, 0);
 	pthread_mutex_init(&g_demux_mutex, 0);
@@ -72,6 +44,30 @@ void CleanData(void)
 	pthread_mutex_init(&g_waitSendPicture_mutex, 0);
 	pthread_cond_init(&g_waitSendPicture_cond, 0);
 	g_sleepSendToIpu = 0;
+}
+
+/* Clears the state of the player. */
+void CleanData(void)
+{
+	resetPass();
+	g_dmaMemAllocCallback = 0;
+	g_dmaMemFreeCallback = 0;
+	g_play = 0;
+	memset(&g_movieSpec, 0, sizeof(g_movieSpec));
+	memset(&g_movieStatus, 0, sizeof(g_movieStatus));
+	g_doSendPacket = 0;
+	g_doRestart = 0;
+	g_isAtHeadPicture = 0;
+	g_isAtTailPicture = 0;
+	memset(&g_movieRestart, 0, sizeof(g_movieRestart));
+	memset(&g_dispPicInfo, 0, sizeof(g_dispPicInfo));
+	memset(&g_ipicInfo, 0, sizeof(g_ipicInfo));
+	memset(&g_firstDispPicInfo, 0, sizeof(g_firstDispPicInfo));
+	g_firstDemuxStartPosIsSet = 0;
+	g_firstDemuxStartPos = 0;
+	g_firstSeqHeadIsScanned = 0;
+	g_firstSeqHeadStartIsFound = 0;
+	g_firstSeqHeadSize = 0;
 }
 
 static int openMovie(StrFile *f)
@@ -116,11 +112,10 @@ int InitDataForStartMovie(const char *name)
 	packetInitMoviePacketInfo(&g_moviePacketInfo);
 	g_firstDemuxStartPosIsSet = 0;
 	g_firstDemuxStartPos = -1;
-	g_firstSeqHeadIsScaned = 0;
+	g_firstSeqHeadIsScanned = 0;
 	g_firstSeqHeadStartIsFound = 0;
 	g_firstSeqHeadSize = 0;
-	g_firstSeqHeadFilePos = 0;
-	GetFileExtention(ext, name);
+	getFileExtension(ext, name);
 	if (!strcasecmp(ext, ".pss") || !strcasecmp(ext, ".psm"))
 		type = AUDIO_TYPE_PSS;
 	else if (strcasecmp(ext, ".mpg") && strcasecmp(ext, ".mpeg") && strcasecmp(ext, ".gigapo")) {
@@ -143,58 +138,13 @@ int TermDataForFinishMovie(void)
 /* Resets the state of a pass and sets up its file, buffers and decoder. */
 int InitDataForRestartMovie(void)
 {
-	int pfs = 0;
-
+	resetPass();
 	g_mainTh_startRestartMovie = 1;
-	g_mainTh_startSendPicture = 0;
-	g_mainTh_finishSendPicture = 0;
-	g_mainTh_isAtEndOfPlay = 0;
-	g_mainTh_waitAtFinalPicture = 0;
-	g_mainTh_canFinishRestartMovie = 0;
-	g_mainTh_finishRestartMovie = 0;
-	g_readTh_exist = 0;
-	g_readTh_returned = 0;
-	g_readTh_canStartDecode = 0;
-	g_decTh_exist = 0;
-	g_decTh_returned = 0;
-	g_decTh_start = 0;
-	g_decTh_startSendPicture = 0;
-	g_decTh_putAllPicture = 0;
-	g_abort = 0;
-	g_abortRead = 0;
-	g_canSetNextMode = 0;
-	g_nextMode = 0;
-	g_putSeqHead = 0;
-	g_makePausePicture = PAUSE_PICTURE_NONE;
-	g_waitRead = 0;
-	pthread_mutex_init(&g_waitRead_mutex, 0);
-	pthread_cond_init(&g_waitRead_cond, 0);
-	pthread_mutex_init(&g_demux_mutex, 0);
-	g_waitDecodeThreadStart = 0;
-	pthread_mutex_init(&g_waitDecodeThreadStart_mutex, 0);
-	pthread_cond_init(&g_waitDecodeThreadStart_cond, 0);
-	g_waitDecode = 0;
-	pthread_mutex_init(&g_voBufReadCount_mutex, 0);
-	pthread_cond_init(&g_waitDecode_cond, 0);
-	g_waitSendPicture = 0;
-	pthread_mutex_init(&g_waitSendPicture_mutex, 0);
-	pthread_cond_init(&g_waitSendPicture_cond, 0);
-	g_sleepSendToIpu = 0;
-	g_mainThAttr.elapsedVblanks = 0;
-	g_mainThAttr.lastReadIndex = -1;
-	g_mainThAttr.framesDisplayed = 0;
-	g_mainThAttr.advanceRead = 0;
-	g_mainThAttr.lastDisplayVblank = 0;
-	g_allVblankCount = 0;
-	g_vblankCountBeforeDecode = 0;
-	g_vblankCountAfterDecode = 0;
-	if (strFileInitStrFile(&g_srcfile, g_movieSpec.name, STRFILE_READ) < 0) {
+	if (strFileInitStrFile(&g_srcfile, g_movieSpec.name) < 0) {
 		movieSetMovieErr(MOVIE_ERR_START);
 		return -1;
 	}
-	if (!strncmp(g_movieSpec.name, "pfs", 3))
-		pfs = 1;
-	if (pfs && !g_movieSpec.mounted) {
+	if (MOVIE_NAME_IS_PFS(g_movieSpec.name) && !g_movieSpec.mounted) {
 		if (scepfsMount(g_movieSpec.device, g_movieSpec.mount, 0, 0, 0) < 0) {
 			movieSetMovieErr(MOVIE_ERR_MOUNT);
 			return -1;
@@ -204,7 +154,6 @@ int InitDataForRestartMovie(void)
 		InitMovieStatus(&g_movieStatus, &g_srcfile, &g_movieSpec);
 	readBufCreate(&g_readBuf);
 	scanBufCreate(&g_scanBuf, scanTimeStamp, SCAN_TIMESTAMPS);
-	g_mpegInited = 0;
 	if (sceMpegInit() != 1) {
 		movieSetMovieErr(MOVIE_ERR_MPEG);
 		return -1;
@@ -241,7 +190,7 @@ int TermDataForFinishRestartMovie(void)
 	videoDecDelete(&videoDec);
 	scanBufDelete(&g_scanBuf);
 	readBufDelete(&g_readBuf);
-	if (!strncmp(g_movieSpec.name, "pfs", 3) && !g_movieSpec.mounted) {
+	if (MOVIE_NAME_IS_PFS(g_movieSpec.name) && !g_movieSpec.mounted) {
 		if (scepfsUmount(g_movieSpec.device) < 0) {
 			movieSetMovieErr(MOVIE_ERR_UMOUNT);
 			return -1;
@@ -264,7 +213,7 @@ void InitMovieStatus(MovieStatus *status, StrFile *f, MovieSpec *spec)
 	status->error = 0;
 	status->state = MOVIE_STATE_PLAY;
 	status->audio = 1;
-	status->duration = movieGetMovieAlltime(g_movieSpec.name);
+	status->duration = movieReadDuration(g_movieSpec.name);
 	status->time = 0;
 }
 
@@ -321,7 +270,3 @@ void SetPictureInfo(PictureInfo *p, PictureInfo *src)
 	}
 	p->time = last;
 }
-
-/* Debug output, compiled out. */
-void dbgPrintPictureInfo(PictureInfo *p)
-{}

@@ -62,6 +62,7 @@
 #define MAX_CENTER_OFFSETS 3 /* frame center offsets of a picture display extension */
 
 #define MPEG_MAX_STREAMS 64
+#define PICTURE_ALIGN 64 /* bytes, of the picture buffers and of the output image */
 #define IPU_POLL_LIMIT 5000 /* polls of a busy IPU before the decoder asks for more data */
 
 /* MpegDecoder.started */
@@ -79,15 +80,15 @@ enum {
 };
 
 /*
- * The work area of sceMpegCreate. The buffers allocated before _alalcSetDynamic stay; those allocated after
- * it are freed together by _alalcFree.
+ * The work area of sceMpegCreate. The buffers allocated before _workSetDynamic stay; those allocated after
+ * it are freed together by _workFree.
  */
 typedef struct {
 	unsigned char *base;
 	unsigned int size;
 	unsigned char *next;
 	unsigned char *dynamic;
-} Alalc;
+} WorkArea;
 
 /* A picture buffer and the parameters of the picture decoded into it. */
 typedef struct {
@@ -135,7 +136,7 @@ struct MpegDecoder {
 	int streamCount;
 	IpuDmaEnv dma;
 	int usePtsGap;
-	long long ptsGap; /* the duration of a field, for the pictures without a time stamp */
+	long long ptsGap; /* the duration of a frame (two fields), for the pictures without a time stamp */
 	int lastPts;
 	long long showCount; /* the fields the last picture is shown for */
 	int halfTicks;
@@ -155,7 +156,7 @@ struct MpegDecoder {
 	long long ptm; /* the time stamp sceSetPtm gives to the next picture */
 	int hasPtm;    /* PTM_* */
 	unsigned char *buffers[REF_BUFFERS];
-	Alalc work;
+	WorkArea work;
 	int frame;
 	int fault;
 	int secondField;
@@ -173,7 +174,7 @@ struct MpegDecoder {
 	int resetDc;
 	int quantizerScale;
 	MpegRefs refs[REF_VIEWS]; /* REFS_FRAME, TOP_FIELD, BOTTOM_FIELD */
-	MpegRef pictures[REF_VIEWS * REF_BUFFERS];
+	MpegRef pictures[REF_VIEWS][REF_BUFFERS]; /* by view, as refs */
 	unsigned char *mbDest; /* the macroblock being reconstructed */
 	int intra, noResidual;
 	int refreshBits; /* bitBuffer must be read again from the IPU */
@@ -191,11 +192,10 @@ struct MpegDecoder {
 /* mpeg.c */
 int _dispatchMpegCallback(sceMpeg *mpeg, sceMpegCbData *data);
 int _dispatchMpegCbNodata(sceMpeg *mpeg);
-void _alalcInit(Alalc *area, unsigned char *base, unsigned int size);
-void _alalcSetDynamic(Alalc *area);
-void _alalcFree(Alalc *area);
-void *_alalcAlloc(MpegDecoder *d, Alalc *area, unsigned int size, unsigned int align);
-int _alalcRest(Alalc *area);
+void _workInit(WorkArea *area, unsigned char *base, unsigned int size);
+void _workSetDynamic(WorkArea *area);
+void _workFree(WorkArea *area);
+void *_workAlloc(MpegDecoder *d, WorkArea *area, unsigned int size, unsigned int align);
 int _sceMpegFlush(sceMpeg *mpeg);
 
 /* seq.c */
@@ -238,7 +238,7 @@ unsigned int _peepBit(MpegDecoder *d, int bits);
 void _flushBuf(MpegDecoder *d, int bits);
 unsigned int _nextBit(MpegDecoder *d, int bits);
 void _nextStartCode(MpegDecoder *d);
-int _sliceB(MpegDecoder *d);
+void _sliceB(MpegDecoder *d);
 int _nextHeader(MpegDecoder *d);
 void _pictureHeader(MpegDecoder *d);
 void _extensionAndUserData(MpegDecoder *d);
@@ -251,7 +251,7 @@ void _copyrightExtension(MpegDecoder *d);
 int _decPicture(MpegDecoder *d);
 void _outputFrame(MpegDecoder *d, int frame, int display);
 int _updateRefImage(MpegDecoder *d, int second);
-void _cpr8(MpegDecoder *d, MpegRef *ref);
+void _storeIpuImage(MpegDecoder *d, MpegRef *ref);
 void _dispRefImage(MpegDecoder *d, MpegRef *ref, int frame);
 void _dispRefImageField(MpegDecoder *d, MpegRef *top, MpegRef *bottom, int frame);
 

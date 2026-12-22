@@ -5,22 +5,6 @@
 
 #include "movie_data.h"
 
-void voBufClean(VoBuf *buf)
-{
-	int i;
-
-	for (i = VO_BUF_SIZE - 1; i >= 0; i--)
-		buf->data[i] = 0;
-	buf->size = 0;
-	buf->writeCount = 0;
-	buf->readCount = 0;
-	for (i = 0; i < VO_BUF_SIZE; i++)
-		CleanPictureInfo(&buf->picture[i]);
-	for (i = 0; i < VO_BUF_SIZE; i++)
-		CleanPictureInfo(&buf->intra[i]);
-	CleanPictureInfo(&buf->lastIntra);
-}
-
 void voBufCreate(VoBuf *buf, void **data, int size)
 {
 	int i;

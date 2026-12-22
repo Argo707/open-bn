@@ -28,16 +28,10 @@ enum {
 	GUI_ACTION_NONE,
 	GUI_ACTION_CURSOR_RIGHT,
 	GUI_ACTION_CURSOR_LEFT,
-	GUI_ACTION_FLASH, /* flash the button */
-	GUI_ACTION_NOP,   /* accepted, does nothing */
 	GUI_ACTION_PRESS, /* draw the button pressed in this frame */
 	GUI_ACTION_HIDE,  /* fade the panel out */
 	GUI_ACTION_SHOW   /* fade the panel in */
 };
-
-/* The bits of movieguiIsAnim. */
-#define GUI_ANIM_FLASH 1
-#define GUI_ANIM_FADE 2
 
 int movieguiDmaMemAllocate(void);
 int movieguiDmaMemFree(void);
@@ -47,8 +41,6 @@ int movieguiGetCursorOfGui(void);
 int movieguiIsShow(void);
 int movieguiSetBtnState(int i, int state);
 int movieguiIsEnable(int i);
-int movieguiIsAnim(void);
-int movieguiSetAnim(int button);
 void movieguiSetTime(long long elapsed, long long duration); /* in MOVIE_CLOCK_HZ ticks */
 
 #ifdef __cplusplus

@@ -9,7 +9,5 @@
 
 int videoCallback(sceMpeg *mpeg, sceMpegCbDataStr *str, void *arg);
 int pcmCallback(sceMpeg *mpeg, sceMpegCbDataStr *str, void *arg);
-int copy2area(unsigned char *d0, int dn0, unsigned char *d1, int dn1, unsigned char *s0, int sn0, unsigned char *s1,
-    int sn1);
 
 #endif

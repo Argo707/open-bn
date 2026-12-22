@@ -8,8 +8,8 @@
 
 #include "movie_strfile.h"
 
-int ReadOneUnit(StrFile *f, int throttle);
-int DemuxSomeData(int throttle);
+int readNextUnit(StrFile *f, int throttle);
+int demuxReadData(int throttle);
 void ReadThreadEntry(void *arg);
 
 #endif

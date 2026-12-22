@@ -6,7 +6,6 @@
 #include "movie_data.h"
 #include "movie_read.h"
 #include "movie_stepback.h"
-#include "lib/scepfsd.h"
 #include <unistd.h>
 #include <sched.h>
 
@@ -19,7 +18,6 @@ void ReadThreadEntryWhenStepBack(void *arg)
 	StrFile *file = &g_srcfile;
 	int haveRef = 0, result;
 
-	g_readTh_exist = 1;
 	g_prevDispPacketFilePos = g_movieRestart.display.filePos;
 	g_prevDispPictureCount = g_movieRestart.display.index;
 	g_prevDispPictureType = g_movieRestart.display.coding.bits.pictureType;
@@ -46,7 +44,7 @@ void ReadThreadEntryWhenStepBack(void *arg)
 		result = scanPrevious();
 		if (result < 0 || g_stepBackStatus != STEPBACK_FOUND)
 			break;
-		if (pickBufOrderResersely(&g_pickBuf, &haveRef)) {
+		if (pickBufOrderReversely(&g_pickBuf, &haveRef)) {
 			g_stepBackStatus = STEPBACK_DECODE;
 			result = decodeTargets();
 		}
@@ -66,14 +64,11 @@ static int scanPrevious(void)
 {
 	StrFile *file = &g_srcfile;
 
-	if (file->pfs)
-		scepfsLseek64(file->fd, file->start, SEEK_SET);
-	else
-		lseek(file->fd, file->start, SEEK_SET);
+	strFileSeek(file, file->start, SEEK_SET);
 	do {
 		if (file->remaining > 0)
-			ReadOneUnit(file, 0);
-		DemuxSomeData(0);
+			readNextUnit(file, 0);
+		demuxReadData(0);
 	} while (g_stepBackStatus != STEPBACK_FOUND && g_demux.state != DEMUX_END && g_demux.state != DEMUX_ERROR
 	    && !g_abortRead);
 	return 0;
@@ -113,19 +108,16 @@ static int readTarget(void)
 {
 	StrFile *file = &g_srcfile;
 
-	if (file->pfs)
-		scepfsLseek64(file->fd, file->start, SEEK_SET);
-	else
-		lseek(file->fd, file->start, SEEK_SET);
+	strFileSeek(file, file->start, SEEK_SET);
 	while (!g_abortRead) {
 		if (!g_readTh_canStartDecode)
 			g_readTh_canStartDecode = 1;
 		if (file->remaining > 0)
-			ReadOneUnit(file, 0);
+			readNextUnit(file, 0);
 		if (g_abortRead)
 			break;
 		pthread_mutex_lock(&g_demux_mutex);
-		DemuxSomeData(0);
+		demuxReadData(0);
 		pthread_mutex_unlock(&g_demux_mutex);
 		sched_yield();
 		if (g_abortRead || !g_demux.remaining)

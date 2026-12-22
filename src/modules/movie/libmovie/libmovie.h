@@ -29,18 +29,15 @@ int movieFastForward(void);
 int movieFastReverse(void);
 int movieSlowForward(void);
 int movieSlowReverse(void);
-int movieStepForward(void);
-int movieStepReverse(void);
 unsigned movieUpdateStatus(int vblanks);
 void movieEndFrame(void);
 int movieIsWaitingAtFinalPicture(void);
 int movieIsFinished(void);
 void movieGetMovieStatus(MovieStatus *status);
 void movieSetMovieErr(int err);
-int movieGetMovieErr(void);
 
 /* movie_duration.c */
-long long movieGetMovieAlltime(const char *name);
+long long movieReadDuration(const char *name);
 
 #ifdef __cplusplus
 }

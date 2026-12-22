@@ -8,12 +8,12 @@ int g_mpegInited = 0, g_play = 0, g_abort = 0, g_abortRead = 0;
 int g_mainTh_startRestartMovie = 0, g_mainTh_startSendPicture = 0, g_mainTh_finishSendPicture = 0;
 int g_mainTh_isAtEndOfPlay = 0, g_mainTh_waitAtFinalPicture = 0, g_mainTh_canFinishRestartMovie = 0,
     g_mainTh_finishRestartMovie = 0;
-int g_readTh_exist = 0, g_readTh_returned = 0, g_readTh_canStartDecode = 0;
-int g_decTh_exist = 0, g_decTh_start = 0, g_decTh_returned = 0, g_decTh_startSendPicture = 0, g_decTh_putAllPicture = 0;
-int g_slowRate = SLOW_RATE, g_doSendPacket = 0, g_doRestart = 0, g_canSetNextMode = 0, g_nextMode = 0, g_putSeqHead = 0,
+int g_readTh_returned = 0, g_readTh_canStartDecode = 0;
+int g_decTh_start = 0, g_decTh_returned = 0, g_decTh_startSendPicture = 0, g_decTh_putAllPicture = 0;
+int g_doSendPacket = 0, g_doRestart = 0, g_canSetNextMode = 0, g_nextMode = 0, g_putSeqHead = 0,
     g_makePausePicture = PAUSE_PICTURE_NONE;
 int g_isAtHeadPicture = 0, g_isAtTailPicture = 0;
-int g_waitRead = 0, g_waitDecodeThreadStart = 0, g_waitDecode = 0, g_waitSendPicture = 0, g_sleepSendToIpu = 0;
+int g_waitDecodeThreadStart = 0, g_waitDecode = 0, g_waitSendPicture = 0, g_sleepSendToIpu = 0;
 
 void *(*g_dmaMemAllocCallback)(int, unsigned *);
 int (*g_dmaMemFreeCallback)(void *, int);
@@ -21,11 +21,9 @@ MovieSpec g_movieSpec;
 MovieStatus g_movieStatus;
 MovieRestart g_movieRestart;
 MoviePacketInfo g_moviePacketInfo;
-PictureInfo g_headPictureInfo, g_tailPictureInfo, g_firstPictureInfo, g_dispPicInfo, g_ipicInfo, g_firstDispPicInfo;
-int g_firstDemuxStartPosIsSet, g_firstDemuxStartPos, g_firstSeqHeadIsScaned, g_firstSeqHeadStartIsFound,
+PictureInfo g_headPictureInfo, g_tailPictureInfo, g_dispPicInfo, g_ipicInfo, g_firstDispPicInfo;
+int g_firstDemuxStartPosIsSet, g_firstDemuxStartPos, g_firstSeqHeadIsScanned, g_firstSeqHeadStartIsFound,
     g_firstSeqHeadSize;
-long long g_firstSeqHeadFilePos;
-int g_allVblankCount, g_vblankCountBeforeDecode, g_vblankCountAfterDecode;
 pthread_t g_decodeThread, g_readThread;
 pthread_mutex_t g_waitRead_mutex;
 pthread_cond_t g_waitRead_cond;

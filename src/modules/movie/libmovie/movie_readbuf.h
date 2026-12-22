@@ -15,7 +15,6 @@ typedef struct {
 	int size;
 	pthread_mutex_t lock;
 	volatile int put, count; /* the end of the data (forwards, the write offset), and its bytes */
-	long long total; /* bytes ever put */
 	long long filePos; /* of the end of the last unit put (backwards: of its start) */
 	int eof; /* the last unit of the file has been put */
 } ReadBuf;
@@ -28,7 +27,5 @@ int readBufEndPut(ReadBuf *b, int size, long long pos, int eof);
 int readBufBeginGet(ReadBuf *b, unsigned char **p);
 int readBufEndGet(ReadBuf *b, int size);
 long long readBufGetFilePos(ReadBuf *b, int index);
-void readBufBeginDevideRing(ReadBuf *b, unsigned char **p0, int *n0, unsigned char **p1, int *n1, unsigned char *p,
-    int size);
 
 #endif

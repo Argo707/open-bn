@@ -13,7 +13,6 @@
 #include "movie_stepback.h"
 #include "movie_mem.h"
 #include "movie_gui.h"
-#include <sched.h>
 #include <unistd.h>
 
 #define VBLANKS_PER_FRAME 2
@@ -117,8 +116,6 @@ static int finishRestartMovie(void)
 {
 	pthread_join(g_decodeThread, NULL);
 	pthread_join(g_readThread, NULL);
-	g_readTh_exist = 0;
-	g_decTh_exist = 0;
 	if ((g_movieStatus.state == MOVIE_STATE_FAST_FORWARD || g_movieStatus.state == MOVIE_STATE_SLOW_FORWARD)
 	    && g_isAtTailPicture == 1)
 		g_tailPictureInfo = g_dispPicInfo;
@@ -135,20 +132,25 @@ static int finishRestartMovie(void)
 	return 0;
 }
 
+/* Ends the pass, for the next one to be in state. */
+static int requestState(int state)
+{
+	g_nextMode = state;
+	g_canSetNextMode = 0;
+	if (g_movieStatus.audio)
+		audioDecStop(&audioDec);
+	g_abort = 1;
+	return 1;
+}
+
 /* The playback requests: each returns 1 when it is taken (see movie_data.h). */
 int movieStop(void)
 {
 	if (g_canSetNextMode) {
 		if (g_movieStatus.state == MOVIE_STATE_PLAY || g_movieStatus.state == MOVIE_STATE_PAUSE
 		    || g_movieStatus.state == MOVIE_STATE_RESUME || g_movieStatus.state == MOVIE_STATE_FAST_REVERSE
-		    || g_movieStatus.state == MOVIE_STATE_FAST_FORWARD) {
-			g_nextMode = MOVIE_STATE_STOP;
-			g_canSetNextMode = 0;
-			if (g_movieStatus.audio)
-				audioDecStop(&audioDec);
-			g_abort = 1;
-			return 1;
-		}
+		    || g_movieStatus.state == MOVIE_STATE_FAST_FORWARD)
+			return requestState(MOVIE_STATE_STOP);
 	}
 	return 0;
 }
@@ -157,17 +159,8 @@ int moviePause(void)
 {
 	if (g_canSetNextMode || g_mainTh_waitAtFinalPicture) {
 		if (g_movieStatus.state == MOVIE_STATE_PLAY || g_movieStatus.state == MOVIE_STATE_RESUME
-		    || g_movieStatus.state == MOVIE_STATE_FAST_REVERSE
-		    || g_movieStatus.state == MOVIE_STATE_FAST_FORWARD
-		    || g_movieStatus.state == MOVIE_STATE_SLOW_FORWARD
-		    || g_movieStatus.state == MOVIE_STATE_SLOW_REVERSE) {
-			g_nextMode = MOVIE_STATE_PAUSE;
-			g_canSetNextMode = 0;
-			if (g_movieStatus.audio)
-				audioDecStop(&audioDec);
-			g_abort = 1;
-			return 1;
-		}
+		    || MOVIE_STATE_IS_TRICK(g_movieStatus.state))
+			return requestState(MOVIE_STATE_PAUSE);
 	}
 	return 0;
 }
@@ -191,14 +184,8 @@ int movieFastForward(void)
 		if (g_isAtTailPicture)
 			return 0;
 		if (g_movieStatus.state == MOVIE_STATE_PLAY || g_movieStatus.state == MOVIE_STATE_PAUSE
-		    || g_movieStatus.state == MOVIE_STATE_RESUME || g_movieStatus.state == MOVIE_STATE_SLOW_FORWARD) {
-			g_nextMode = MOVIE_STATE_FAST_FORWARD;
-			g_canSetNextMode = 0;
-			if (g_movieStatus.audio)
-				audioDecStop(&audioDec);
-			g_abort = 1;
-			return 1;
-		}
+		    || g_movieStatus.state == MOVIE_STATE_RESUME || g_movieStatus.state == MOVIE_STATE_SLOW_FORWARD)
+			return requestState(MOVIE_STATE_FAST_FORWARD);
 	}
 	return 0;
 }
@@ -209,14 +196,8 @@ int movieFastReverse(void)
 		if (g_isAtHeadPicture)
 			return 0;
 		if (g_movieStatus.state == MOVIE_STATE_PLAY || g_movieStatus.state == MOVIE_STATE_PAUSE
-		    || g_movieStatus.state == MOVIE_STATE_RESUME || g_movieStatus.state == MOVIE_STATE_SLOW_REVERSE) {
-			g_nextMode = MOVIE_STATE_FAST_REVERSE;
-			g_canSetNextMode = 0;
-			if (g_movieStatus.audio)
-				audioDecStop(&audioDec);
-			g_abort = 1;
-			return 1;
-		}
+		    || g_movieStatus.state == MOVIE_STATE_RESUME || g_movieStatus.state == MOVIE_STATE_SLOW_REVERSE)
+			return requestState(MOVIE_STATE_FAST_REVERSE);
 	}
 	return 0;
 }
@@ -227,15 +208,8 @@ int movieSlowForward(void)
 		if (g_isAtTailPicture)
 			return 0;
 		if (g_movieStatus.state == MOVIE_STATE_PLAY || g_movieStatus.state == MOVIE_STATE_PAUSE
-		    || g_movieStatus.state == MOVIE_STATE_RESUME || g_movieStatus.state == MOVIE_STATE_FAST_FORWARD) {
-			g_nextMode = MOVIE_STATE_SLOW_FORWARD;
-			g_canSetNextMode = 0;
-			g_slowRate = SLOW_RATE;
-			if (g_movieStatus.audio)
-				audioDecStop(&audioDec);
-			g_abort = 1;
-			return 1;
-		}
+		    || g_movieStatus.state == MOVIE_STATE_RESUME || g_movieStatus.state == MOVIE_STATE_FAST_FORWARD)
+			return requestState(MOVIE_STATE_SLOW_FORWARD);
 	}
 	return 0;
 }
@@ -246,33 +220,10 @@ int movieSlowReverse(void)
 		if (g_isAtHeadPicture)
 			return 0;
 		if (g_movieStatus.state == MOVIE_STATE_PLAY || g_movieStatus.state == MOVIE_STATE_PAUSE
-		    || g_movieStatus.state == MOVIE_STATE_RESUME || g_movieStatus.state == MOVIE_STATE_FAST_REVERSE) {
-			g_nextMode = MOVIE_STATE_SLOW_REVERSE;
-			g_canSetNextMode = 0;
-			g_slowRate = SLOW_RATE;
-			if (g_movieStatus.audio)
-				audioDecStop(&audioDec);
-			g_abort = 1;
-			return 1;
-		}
+		    || g_movieStatus.state == MOVIE_STATE_RESUME || g_movieStatus.state == MOVIE_STATE_FAST_REVERSE)
+			return requestState(MOVIE_STATE_SLOW_REVERSE);
 	}
 	return 0;
-}
-
-int movieStepForward(void)
-{
-	if (!movieSlowForward())
-		return 0;
-	g_slowRate = STEP_RATE;
-	return 1;
-}
-
-int movieStepReverse(void)
-{
-	if (!movieSlowReverse())
-		return 0;
-	g_slowRate = STEP_RATE;
-	return 1;
 }
 
 /*
@@ -292,7 +243,7 @@ static void signalThreads(void)
 		pthread_cond_signal(&g_waitDecodeThreadStart_cond);
 	if (g_readTh_returned && !g_readTh_canStartDecode)
 		g_readTh_canStartDecode = 1;
-	if (g_waitDecode && voBuf.writeCount - voBuf.readCount < voBuf.size)
+	if (g_waitDecode && !voBufIsFull(&voBuf))
 		pthread_cond_signal(&g_waitDecode_cond);
 	if (g_waitSendPicture && g_movieStatus.state != MOVIE_STATE_PAUSE)
 		pthread_cond_signal(&g_waitSendPicture_cond);
@@ -310,10 +261,7 @@ static int updatePlayback(int vblanks)
 			if (g_waitSendPicture && g_movieStatus.state != MOVIE_STATE_PAUSE)
 				pthread_cond_signal(&g_waitSendPicture_cond);
 			if (g_decTh_startSendPicture && !g_mainTh_startSendPicture) {
-				if (g_movieStatus.state == MOVIE_STATE_FAST_FORWARD
-				    || g_movieStatus.state == MOVIE_STATE_FAST_REVERSE
-				    || g_movieStatus.state == MOVIE_STATE_SLOW_FORWARD
-				    || g_movieStatus.state == MOVIE_STATE_SLOW_REVERSE)
+				if (MOVIE_STATE_IS_TRICK(g_movieStatus.state))
 					g_mainTh_startSendPicture = 1;
 				else {
 					ps2_gs_gparam *gp = ps2_gs_get_gparam();
@@ -348,7 +296,7 @@ static int updatePlayback(int vblanks)
 						int duration;
 						if (g_movieStatus.state == MOVIE_STATE_SLOW_FORWARD
 						    || g_movieStatus.state == MOVIE_STATE_SLOW_REVERSE)
-							duration = g_mainThAttr.framesDisplayed * g_slowRate;
+							duration = g_mainThAttr.framesDisplayed * SLOW_RATE;
 						else
 							duration = g_mainThAttr.framesDisplayed * VBLANKS_PER_FRAME;
 						if (now > duration - 1)
@@ -427,7 +375,6 @@ static int updatePlayback(int vblanks)
 	}
 	audioDecCutDownVolume(&audioDec);
 	audioDecSendToIOP(&audioDec);
-	g_allVblankCount++;
 	return 0;
 }
 
@@ -452,7 +399,7 @@ static void interpolateField(int index);
  * Returns the chain that shows the next picture of the output ring when it is due, otherwise
  * the one that draws again the picture already uploaded. In normal play a picture is due when
  * fewer pictures have been shown than frames have elapsed and the displayed field is the
- * picture's first field; in the slow modes every g_slowRate frames; in the fast modes at once.
+ * picture's first field; in the slow modes every SLOW_RATE frames; in the fast modes at once.
  */
 static MovieChain *selectPicture(int vblanks)
 {
@@ -480,7 +427,7 @@ static MovieChain *selectPicture(int vblanks)
 			}
 		} else if (g_movieStatus.state == MOVIE_STATE_SLOW_FORWARD
 		    || g_movieStatus.state == MOVIE_STATE_SLOW_REVERSE) {
-			if (attr->elapsedVblanks >= attr->framesDisplayed * g_slowRate * VBLANKS_PER_FRAME
+			if (attr->elapsedVblanks >= attr->framesDisplayed * SLOW_RATE * VBLANKS_PER_FRAME
 			    && read >= 0) {
 				index = read;
 				interpolate = 1;
@@ -517,11 +464,9 @@ static MovieChain *selectPicture(int vblanks)
 			if (interpolate)
 				interpolateField(index);
 			chain = &g_chain[index][CHAIN_UPLOAD_AND_DRAW];
-			attr->lastReadIndex = index;
 			if (advance) {
 				attr->advanceRead = 1;
 				attr->framesDisplayed++;
-				attr->lastDisplayVblank = attr->elapsedVblanks;
 			}
 			g_dispPicInfo = voBuf.picture[index];
 			g_ipicInfo = voBuf.intra[index];
@@ -558,87 +503,37 @@ static MovieChain *selectPicture(int vblanks)
 	return chain;
 }
 
-typedef struct {
-	int above, below;
-} __attribute__((aligned(8))) PixelPair;
+#define RGBA_HALVES 0xfefefefeu /* the bits of a pixel that stay in their channel when halved */
 
-typedef struct {
-	int blue, green;
-} __attribute__((aligned(8))) ColorChannels;
-
-#define AVG_CHANNEL(px, shift) (((((px).above >> (shift)) & 255) + (((px).below >> (shift)) & 255)) >> 1)
-
-/* Averages two RGBA pixels channel by channel into out.above. */
-#define INTERPOLATE_PAIR(out, top, bottom) { \
- px = (PixelPair){ (top), (bottom) }; \
- avg = AVG_CHANNEL(px, 8); \
- channels = (ColorChannels){ 0, avg << 8 }; \
- avg = AVG_CHANNEL(px, 16); \
- channels.blue = avg << 16; \
- avg = AVG_CHANNEL(px, 24); \
- px.above &= 255; \
- px.below &= 255; \
- px.above = px.below + px.above; \
- px.above >>= 1; \
- px.above = channels.green | px.above; \
- px.above = channels.blue | px.above; \
- px.above |= (unsigned)avg << 24; \
- (out) = px; \
+/* The average of two RGBA pixels, channel by channel: the bits they share and half of the others. */
+static inline unsigned averagePixels(unsigned a, unsigned b)
+{
+	return (a & b) + (((a ^ b) & RGBA_HALVES) >> 1);
 }
 
 /*
  * Rebuilds one field of output picture index from the other, for a picture that stays on screen:
  * each line of the odd field (of the even field when the top field comes first) becomes the
- * average of the lines around it. The picture is stored in columns 16 pixels wide, so the pixel
- * above is 16 words back.
+ * average of the lines around it, or a copy of the only one at the edge. The picture is stored in
+ * columns 16 pixels wide, so the pixel above is 16 words back.
  */
 static void interpolateField(int index)
 {
-	int i, j, k, pos = 0;
-	PixelPair px, result;
-	ColorChannels channels;
-	int avg;
-	int *data = voBuf.data[index];
-	int w = voBuf.picture[index].width;
-	int h = voBuf.picture[index].height;
+	unsigned *column = voBuf.data[index];
+	int columns = voBuf.picture[index].width / MACROBLOCK_SIZE;
+	int lines = voBuf.picture[index].height / MACROBLOCK_SIZE * MACROBLOCK_SIZE;
+	int first = voBuf.picture[index].coding.flags & MPEG_FLAG_TOP_FIELD_FIRST ? 0 : 1;
+	int i, j, k;
 
-	w = w / MACROBLOCK_SIZE * MACROBLOCK_SIZE;
-	h = h / MACROBLOCK_SIZE * MACROBLOCK_SIZE;
-	if (!((int)((unsigned long long)voBuf.picture[index].coding.flags >> MPEG_FLAG_TOP_FIELD_FIRST_SHIFT) & 1)) {
-		for (i = 0; i < w / MACROBLOCK_SIZE; i++)
-			for (j = 0; j < h; j++)
-				for (k = 0; k < MACROBLOCK_SIZE; k++) {
-					if (j & 1) {
-						if (j == h - 1)
-							data[pos] = data[pos - MACROBLOCK_SIZE];
-						else {
-							INTERPOLATE_PAIR(result, data[pos - MACROBLOCK_SIZE],
-							    data[pos + MACROBLOCK_SIZE]);
-							data[pos] = result.above;
-						}
-					}
-					pos++;
-				}
-	} else {
-		for (i = 0; i < w / MACROBLOCK_SIZE; i++)
-			for (j = 0; j < h; j++)
-				for (k = 0; k < MACROBLOCK_SIZE; k++) {
-					if (!(j & 1)) {
-						if (j == 0)
-							data[pos] = data[pos + MACROBLOCK_SIZE];
-						else {
-							INTERPOLATE_PAIR(result, data[pos - MACROBLOCK_SIZE],
-							    data[pos + MACROBLOCK_SIZE]);
-							data[pos] = result.above;
-						}
-					}
-					pos++;
-				}
-	}
+	for (i = 0; i < columns; i++, column += lines * MACROBLOCK_SIZE)
+		for (j = first; j < lines; j += 2) {
+			unsigned *line = column + j * MACROBLOCK_SIZE;
+			unsigned *above = j > 0 ? line - MACROBLOCK_SIZE : line + MACROBLOCK_SIZE;
+			unsigned *below = j < lines - 1 ? line + MACROBLOCK_SIZE : line - MACROBLOCK_SIZE;
+			for (k = 0; k < MACROBLOCK_SIZE; k++)
+				line[k] = averagePixels(above[k], below[k]);
+		}
 }
-
-#undef INTERPOLATE_PAIR
-#undef AVG_CHANNEL
 
 void movieEndFrame(void)
 {
@@ -646,7 +541,7 @@ void movieEndFrame(void)
 		voBuf.readCount++;
 		pthread_cond_signal(&g_waitDecode_cond);
 		g_mainThAttr.advanceRead = 0;
-	} else if (g_waitDecode && voBuf.writeCount - voBuf.readCount < voBuf.size)
+	} else if (g_waitDecode && !voBufIsFull(&voBuf))
 		pthread_cond_signal(&g_waitDecode_cond);
 }
 
@@ -671,9 +566,4 @@ void movieSetMovieErr(int err)
 		g_movieStatus.error = err;
 		g_abort = 1;
 	}
-}
-
-int movieGetMovieErr(void)
-{
-	return g_movieStatus.error;
 }

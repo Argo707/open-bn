@@ -32,27 +32,17 @@ enum {
 };
 extern MovieChain g_chain[VO_BUF_SIZE][CHAINS_PER_PICTURE];
 
-/* What a packet of makePacket does. */
-enum {
-	PACKET_UPLOAD_AND_DRAW,
-	PACKET_DRAW,
-	PACKET_DRAW_FILTERED
-};
-
 #ifdef __cplusplus
 extern "C" {
 #endif
 
 int memDmaMemAllocate(void);
 int memDmaMemFree(void);
-unsigned memGetPhysAddrForVobufdata(void *p, int picture);
-unsigned memGetPhysAddrForPacket(void *p);
+void *memAllocDma(int size, unsigned *pages);
+int memFreeDma(void *p, int size);
+unsigned memGetPhysAddr(const unsigned *pages, void *area, void *p);
 unsigned memGetPhysAddrForDmaTag(void *p);
 void memMakeDmaTag(int width, int height);
-void makePacket(int dma, int mode, MovieQword *packet, int *size, int *parts, MovieQword **addresses, int *video,
-    int *lengths, MovieQword *src, int width, int height, unsigned blockWidth, unsigned blockHeight);
-void makeTestPacketWithoutDmaTag(MovieQword *packet, int *size, int w, int h);
-void DbgPrintTag(const char *name, unsigned *tag, int count);
 
 #ifdef __cplusplus
 }

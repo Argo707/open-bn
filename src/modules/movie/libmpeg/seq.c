@@ -9,12 +9,15 @@
 
 #define MAX_VERTICAL_SIZE 2800
 
+/* The bits of the values in the sequence header; the sequence extension holds the bits above them. */
+#define SIZE_VALUE_BITS 12
+#define SIZE_VALUE_MASK ((1 << SIZE_VALUE_BITS) - 1)
+#define BIT_RATE_VALUE_BITS 18
+#define VBV_SIZE_VALUE_BITS 10
+
 typedef unsigned int QuadWord __attribute__((mode(TI))); /* 128 bits */
 
 static void loadMatrix(MpegDecoder *d, unsigned int command, QuadWord *matrix);
-static void initBuffers(MpegRef *frameA, MpegRef *frameB, MpegRef *frameC, MpegRef *topA, MpegRef *topB, MpegRef *topC,
-    MpegRef *bottomA, MpegRef *bottomB, MpegRef *bottomC, unsigned char *bufA, unsigned char *bufB, unsigned char *bufC,
-    int width, int height);
 
 /* The stream is MPEG-1 until a sequence extension is read. */
 void _initSeqAgain(MpegDecoder *d)
@@ -87,31 +90,20 @@ void _sendDataToIPU(MpegDecoder *d, void *data, int size)
 	sceIpuStartDMA(&d->dma, data, size);
 }
 
-static int initPicture(MpegRef *ref, int width, int height)
-{
-	ref->width = width;
-	ref->height = height;
-	ref->mbWidth = width >> MB_SHIFT;
-	ref->mbHeight = height >> MB_SHIFT;
-	return 1;
-}
-
 void _sequenceHeader(MpegDecoder *d)
 {
-	unsigned int bits;
-
 	d->firstField = 0;
-	/* horizontal_size_value, vertical_size_value, aspect_ratio_information, frame_rate_code */
-	bits = _nextBit(d, 32);
-	d->verticalSize = (bits >> 8) & 0xfff;
-	d->horizontalSize = bits >> 20;
+	d->horizontalSize = _nextBit(d, SIZE_VALUE_BITS);
+	d->verticalSize = _nextBit(d, SIZE_VALUE_BITS);
+	_nextBit(d, 4); /* aspect_ratio_information */
+	_nextBit(d, 4); /* frame_rate_code */
 	if (d->verticalSize > MAX_VERTICAL_SIZE)
 		_Error(d, "vertical size > 2800");
 
-	/* bit_rate_value, marker_bit, vbv_buffer_size_value, constrained_parameters_flag */
-	bits = _nextBit(d, 30);
-	d->vbvSize = (bits >> 1) & 0x3ff;
-	d->bitRate = bits >> 12;
+	d->bitRate = _nextBit(d, BIT_RATE_VALUE_BITS);
+	_nextBit(d, 1); /* marker_bit */
+	d->vbvSize = _nextBit(d, VBV_SIZE_VALUE_BITS);
+	_nextBit(d, 1); /* constrained_parameters_flag */
 	/* A matrix in the stream is loaded by IPU_SETIQ straight from the input FIFO */
 	d->loadIntra = _nextBit(d, 1);
 	if (d->loadIntra) {
@@ -132,6 +124,15 @@ void _sequenceHeader(MpegDecoder *d)
 	_initSeq(d->owner);
 }
 
+static void initPicture(MpegRef *ref, unsigned char *data, int width, int height)
+{
+	ref->data = data;
+	ref->width = width;
+	ref->height = height;
+	ref->mbWidth = width >> MB_SHIFT;
+	ref->mbHeight = height >> MB_SHIFT;
+}
+
 /*
  * Sets the defaults of MPEG-1 and allocates the three picture buffers again when the size changes; ends the decoding
  * when they do not fit in the work area.
@@ -139,7 +140,7 @@ void _sequenceHeader(MpegDecoder *d)
 void _initSeq(sceMpeg *mpeg)
 {
 	MpegDecoder *d = mpeg->decoder;
-	int width, height, rows;
+	int width, height, rows, bottom, i;
 	unsigned int size;
 
 	if (!d->mpeg2) {
@@ -163,47 +164,23 @@ void _initSeq(sceMpeg *mpeg)
 		mpeg->width = width;
 		mpeg->height = height;
 		size = d->mbWidth * rows * MB_BYTES;
-		_alalcFree(&d->work);
-		d->buffers[0] = _alalcAlloc(d, &d->work, size, 64);
-		d->buffers[1] = _alalcAlloc(d, &d->work, size, 64);
-		d->buffers[2] = _alalcAlloc(d, &d->work, size, 64);
+		_workFree(&d->work);
+		for (i = 0; i < REF_BUFFERS; i++)
+			d->buffers[i] = _workAlloc(d, &d->work, size, PICTURE_ALIGN);
 		if (!d->buffers[0] || !d->buffers[1] || !d->buffers[2]) {
 			mpeg->width = mpeg->height = 0;
 			d->tooLarge = 1;
 			d->end = 1;
 			return;
 		}
-		initBuffers(&d->pictures[0], &d->pictures[1], &d->pictures[2], &d->pictures[3], &d->pictures[4],
-		    &d->pictures[5], &d->pictures[6], &d->pictures[7], &d->pictures[8], d->buffers[0], d->buffers[1],
-		    d->buffers[2], width, height);
-		initPicture(&d->pictures[0], width, height);
-		initPicture(&d->pictures[1], width, height);
-		initPicture(&d->pictures[2], width, height);
-		initPicture(&d->pictures[3], width, height >> 1);
-		initPicture(&d->pictures[4], width, height >> 1);
-		initPicture(&d->pictures[5], width, height >> 1);
-		initPicture(&d->pictures[6], width, height >> 1);
-		initPicture(&d->pictures[7], width, height >> 1);
-		initPicture(&d->pictures[8], width, height >> 1);
+		/* The macroblocks of the bottom field follow those of the top field in each buffer */
+		bottom = d->mbWidth * rows / 2 * MB_BYTES;
+		for (i = 0; i < REF_BUFFERS; i++) {
+			initPicture(&d->pictures[REFS_FRAME][i], d->buffers[i], width, height);
+			initPicture(&d->pictures[TOP_FIELD][i], d->buffers[i], width, height / 2);
+			initPicture(&d->pictures[BOTTOM_FIELD][i], d->buffers[i] + bottom, width, height / 2);
+		}
 	}
-}
-
-/* The macroblocks of the bottom field follow those of the top field in each buffer. */
-static void initBuffers(MpegRef *frameA, MpegRef *frameB, MpegRef *frameC, MpegRef *topA, MpegRef *topB, MpegRef *topC,
-    MpegRef *bottomA, MpegRef *bottomB, MpegRef *bottomC, unsigned char *bufA, unsigned char *bufB, unsigned char *bufC,
-    int width, int height)
-{
-	int offset = width * height / (2 * MB_PIXELS * MB_PIXELS) * MB_BYTES;
-
-	frameA->data = bufA;
-	frameB->data = bufB;
-	frameC->data = bufC;
-	topA->data = bufA;
-	topB->data = bufB;
-	topC->data = bufC;
-	bottomA->data = bufA + offset;
-	bottomB->data = bufB + offset;
-	bottomC->data = bufC + offset;
 }
 
 /*
@@ -236,32 +213,27 @@ static void loadMatrix(MpegDecoder *d, unsigned int command, QuadWord *matrix)
 
 void _sequenceExtension(MpegDecoder *d)
 {
-	unsigned int bits;
-	int profile, widthExt, heightExt, rateExt, vbvExt;
+	int profile, widthExt, heightExt;
 
 	d->mpeg2 = 1;
 	_ipuSetMPEG1(0);
-	/*
-	 * profile_and_level_indication, progressive_sequence, chroma_format, horizontal_size_extension,
-	 * vertical_size_extension, bit_rate_extension, marker_bit
-	 */
-	bits = _nextBit(d, 28);
-	rateExt = (bits >> 1) & 0xfff;
-	heightExt = (bits >> 13) & 3;
-	widthExt = (bits >> 15) & 3;
-	d->chromaFormat = (bits >> 17) & 3;
+	profile = _nextBit(d, 8); /* profile_and_level_indication */
+	d->progressive = _nextBit(d, 1);
+	d->chromaFormat = _nextBit(d, 2);
 	if (d->chromaFormat != CHROMA_420)
 		_Error(d, "_chroma_format needs to be 1: 420");
-	d->progressive = (bits >> 19) & 1;
-	profile = bits >> 20;
-	/* vbv_buffer_size_extension, low_delay, frame_rate_extension_n, frame_rate_extension_d */
-	vbvExt = _nextBit(d, 16) >> 8;
+	widthExt = _nextBit(d, 2);
+	heightExt = _nextBit(d, 2);
+	d->horizontalSize = (widthExt << SIZE_VALUE_BITS) | (d->horizontalSize & SIZE_VALUE_MASK);
+	d->verticalSize = (heightExt << SIZE_VALUE_BITS) | (d->verticalSize & SIZE_VALUE_MASK);
+	d->bitRate += _nextBit(d, 12) << BIT_RATE_VALUE_BITS;
+	_nextBit(d, 1); /* marker_bit */
+	d->vbvSize += _nextBit(d, 8) << VBV_SIZE_VALUE_BITS;
+	_nextBit(d, 1); /* low_delay */
+	_nextBit(d, 2); /* frame_rate_extension_n */
+	_nextBit(d, 5); /* frame_rate_extension_d */
 	if (profile != PROFILE_MP_ML && profile != PROFILE_SP_ML)
 		_Error(d, "Unsupported profile/level");
-	d->horizontalSize = (widthExt << 12) | (d->horizontalSize & 0xfff);
-	d->verticalSize = (heightExt << 12) | (d->verticalSize & 0xfff);
-	d->bitRate += rateExt << 18;
-	d->vbvSize += vbvExt << 10;
 }
 
 void _sequenceDisplayExtension(MpegDecoder *d)

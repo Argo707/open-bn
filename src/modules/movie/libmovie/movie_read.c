@@ -5,11 +5,9 @@
 
 #include "movie_data.h"
 #include "movie_read.h"
-#include "lib/scepfsd.h"
 #include <errno.h>
 #include <unistd.h>
 #include <sched.h>
-#include <string.h>
 
 /* The read units the read ring may hold with throttle: with up to one picture decoded, with two */
 #define READ_AHEAD_UNITS 3
@@ -20,7 +18,7 @@
  * one read). With throttle it reads only while the ring holds fewer units than the pictures
  * decoded ahead allow. Returns the bytes read, 0 for none, -1 past the end of the file.
  */
-int ReadOneUnit(StrFile *f, int throttle)
+int readNextUnit(StrFile *f, int throttle)
 {
 	ReadBuf *b = &g_readBuf;
 	unsigned char *p;
@@ -38,21 +36,16 @@ int ReadOneUnit(StrFile *f, int throttle)
 		int frames = voBufCount(&voBuf);
 		if (!space)
 			read = 0;
-		else if (frames == 0 && queued >= READ_AHEAD_UNITS)
-			read = 0;
-		else if (frames == 1 && queued >= READ_AHEAD_UNITS)
+		else if (frames < 2 && queued >= READ_AHEAD_UNITS)
 			read = 0;
 		else if (frames == 2 && queued >= READ_AHEAD_UNITS_MORE)
 			read = 0;
 		if (!read)
 			return 0;
 	}
-	if (f->reverse == 1) {
-		if (f->pfs)
-			pos = scepfsLseek64(f->fd, -size, SEEK_CUR);
-		else
-			pos = lseek(f->fd, -size, SEEK_CUR);
-	} else
+	if (f->reverse == 1)
+		pos = strFileSeek(f, -size, SEEK_CUR);
+	else
 		pos = f->start + f->readBytes;
 	end = pos + size;
 	if (end > f->size)
@@ -75,12 +68,9 @@ int ReadOneUnit(StrFile *f, int throttle)
 		}
 		left -= chunk;
 	}
-	if (f->reverse == 1) {
-		if (f->pfs)
-			pos = scepfsLseek64(f->fd, -size, SEEK_CUR);
-		else
-			pos = lseek(f->fd, -size, SEEK_CUR);
-	} else
+	if (f->reverse == 1)
+		pos = strFileSeek(f, -size, SEEK_CUR);
+	else
 		pos = end;
 	readBufEndPut(b, size, pos, f->remaining == 0);
 	strFileUnlockAccess(f);
@@ -91,7 +81,7 @@ int ReadOneUnit(StrFile *f, int throttle)
  * Demuxes the data of the read ring. With throttle it demuxes only as much as the video ring needs
  * for the pictures decoded ahead, nothing when it holds enough. Returns -1 after an error.
  */
-int DemuxSomeData(int throttle)
+int demuxReadData(int throttle)
 {
 	int size = -1;
 
@@ -137,13 +127,8 @@ void ReadThreadEntry(void *arg)
 {
 	StrFile *f = &g_srcfile;
 
-	g_readTh_exist = 1;
-	if (f->type != STRFILE_GIGAPO) {
-		if (f->pfs)
-			scepfsLseek64(f->fd, f->start, SEEK_SET);
-		else
-			lseek(f->fd, f->start, SEEK_SET);
-	}
+	if (f->type != STRFILE_GIGAPO)
+		strFileSeek(f, f->start, SEEK_SET);
 	do {
 		int err;
 		if (!f->remaining && demuxFinished(&g_demux))
@@ -154,14 +139,14 @@ void ReadThreadEntry(void *arg)
 			int throttle = 0;
 			if (g_decTh_start)
 				throttle = 1;
-			ReadOneUnit(f, throttle);
+			readNextUnit(f, throttle);
 		}
 		sched_yield();
 		if (g_abortRead)
 			break;
 		err = pthread_mutex_trylock(&g_demux_mutex);
 		if (!err) {
-			DemuxSomeData(g_decTh_start && !g_sleepSendToIpu && !voBufIsFull(&voBuf));
+			demuxReadData(g_decTh_start && !g_sleepSendToIpu && !voBufIsFull(&voBuf));
 			pthread_mutex_unlock(&g_demux_mutex);
 		} else if (err == EBUSY) {
 			pthread_mutex_lock(&g_demux_mutex);
@@ -202,9 +187,7 @@ void ReadThreadEntry(void *arg)
 			if (wait) {
 				g_readTh_canStartDecode = 1;
 				pthread_mutex_lock(&g_waitRead_mutex);
-				g_waitRead = 1;
 				pthread_cond_wait(&g_waitRead_cond, &g_waitRead_mutex);
-				g_waitRead = 0;
 				pthread_mutex_unlock(&g_waitRead_mutex);
 			}
 		}

@@ -7,49 +7,23 @@
 
 #include "movie_data.h"
 #include "movie_scanbuf.h"
-#include "movie_callbacks.h"
-#include "movie_debug.h"
 #include <string.h>
 
 void scanBufCreate(ScanBuf *b, volatile TimeStamp *ts, int count)
 {
-	int i;
-
 	b->count = 0;
-	b->total = 0;
 	b->processed = 0;
 	b->size = SCAN_BYTES;
 	b->hasData = 0;
 	b->scanned = 0;
 	b->current = 0;
 	b->num = 0;
-	memset((void *)b->pictures, 0, sizeof(b->pictures));
 	b->keepSize = 0;
 	pthread_mutex_init(&b->lock, 0);
 	b->timestamps = ts;
 	b->tsSize = count;
 	b->tsCount = 0;
 	b->tsPut = 0;
-	for (i = 0; i < b->tsSize; i++) {
-		b->timestamps[i].pts = -1;
-		b->timestamps[i].dts = -1;
-		b->timestamps[i].pos = 0;
-		b->timestamps[i].len = 0;
-		b->timestamps[i].filePos = -1;
-		b->timestamps[i].index = 0;
-		b->timestamps[i].packetSize = 0;
-		b->timestamps[i].firstIndex = 0;
-	}
-	for (i = 0; i < SCAN_TIMESTAMPS; i++) {
-		b->saved[i].pts = -1;
-		b->saved[i].dts = -1;
-		b->saved[i].pos = 0;
-		b->saved[i].len = 0;
-		b->saved[i].filePos = -1;
-		b->saved[i].index = 0;
-		b->saved[i].packetSize = 0;
-		b->saved[i].firstIndex = 0;
-	}
 	b->savedCount = 0;
 	b->last.pts = -1;
 	b->last.dts = -1;
@@ -82,7 +56,6 @@ int scanBufEndPut(ScanBuf *b, int size)
 {
 	pthread_mutex_lock(&b->lock);
 	b->count += size;
-	b->total += size;
 	if (b->count >= b->size) {
 		pthread_mutex_unlock(&b->lock);
 		return 0;
@@ -124,7 +97,7 @@ int scanBufScanPicture(ScanBuf *b)
 		return 0;
 	}
 	/* Backwards, the head kept from the newer unit read before continues this one */
-	if ((g_movieStatus.state == MOVIE_STATE_FAST_REVERSE || g_stepBackStatus == STEPBACK_SCAN) && b->keepSize > 0) {
+	if (READING_BACKWARDS() && b->keepSize > 0) {
 		for (i = 0; i < b->savedCount; i++) {
 			b->timestamps[b->tsPut].pts = b->saved[i].pts;
 			b->timestamps[b->tsPut].dts = b->saved[i].dts;
@@ -142,7 +115,6 @@ int scanBufScanPicture(ScanBuf *b)
 	}
 	b->current = 0;
 	b->num = 0;
-	memset((void *)b->pictures, 0, sizeof(b->pictures));
 	active = 0;
 	start = 0;
 	type = -1;
@@ -185,7 +157,7 @@ int scanBufScanPicture(ScanBuf *b)
 				int k, index;
 				start = p - b->data;
 				k = findStamp(b, start);
-				type = (p[5] >> 3) & 7; /* picture_coding_type */
+				type = PICTURE_CODING_TYPE(p);
 				p += START_CODE_SIZE;
 				if (k >= 0) {
 					if (b->timestamps[k].filePos == b->last.filePos)
@@ -207,7 +179,7 @@ int scanBufScanPicture(ScanBuf *b)
 	b->keepStart = 0;
 	b->keepSize = 0;
 	b->savedCount = 0;
-	if (g_movieStatus.state == MOVIE_STATE_FAST_REVERSE || g_stepBackStatus == STEPBACK_SCAN) {
+	if (READING_BACKWARDS()) {
 		b->keepStart = 0;
 		b->keepSize = first;
 	} else if (active) {
@@ -255,7 +227,7 @@ static void advanceScan(ScanBuf *b)
 			b->tsPut = j;
 			b->count = b->keepSize;
 		} else {
-			if (g_movieStatus.state == MOVIE_STATE_FAST_REVERSE || g_stepBackStatus == STEPBACK_SCAN) {
+			if (READING_BACKWARDS()) {
 				int i, first;
 				memcpy(b->temp, b->data, b->keepSize);
 				first = findStamp(b, b->keepSize - 1);
@@ -287,21 +259,19 @@ static void advanceScan(ScanBuf *b)
  */
 int scanBufSendDataToViBuf(ScanBuf *b)
 {
-	unsigned char *p0, *p1, *src;
-	int n0, n1, len, sent, i, bytes = 0;
+	RingSpan space;
+	int sent, i, bytes = 0;
 
 	pthread_mutex_lock(&b->lock);
 	if (!b->hasData || !b->scanned) {
 		pthread_mutex_unlock(&b->lock);
 		return 0;
 	}
-	videoDecBeginPut(&videoDec, &p0, &n0, &p1, &n1);
-	if (n0 + n1 >= g_firstSeqHeadSize + b->current && b->current) {
+	videoDecBeginPut(&videoDec, &space);
+	if (RING_SPAN_SIZE(&space) >= g_firstSeqHeadSize + b->current && b->current) {
 		if (b->num > 0 && b->processed == 0) {
-			src = g_firstSeqHead;
-			len = g_firstSeqHeadSize;
-			videoDecBeginPut(&videoDec, &p0, &n0, &p1, &n1);
-			sent = copy2area(p0, n0, p1, n1, src, len, 0, 0);
+			videoDecBeginPut(&videoDec, &space);
+			sent = ringCopyData(&space, g_firstSeqHead, g_firstSeqHeadSize);
 			videoDecEndPut(&videoDec, sent);
 		}
 		for (i = 0; i < b->num; i++) {
@@ -309,21 +279,16 @@ int scanBufSendDataToViBuf(ScanBuf *b)
 			if (g_movieStatus.state == MOVIE_STATE_FAST_REVERSE)
 				k = b->num - 1 - i;
 			if (b->pictures[k].selected) {
-				src = b->data + b->pictures[k].offset;
-				len = b->pictures[k].size;
-				videoDecBeginPut(&videoDec, &p0, &n0, &p1, &n1);
-				b->pictures[k].ts.pos = p0 - videoDec.vibuf.data;
-				b->pictures[k].ts.len = len;
+				videoDecBeginPut(&videoDec, &space);
+				b->pictures[k].ts.pos = space.first - videoDec.vibuf.data;
+				b->pictures[k].ts.len = b->pictures[k].size;
 				viBufPutTs(&videoDec.vibuf, &b->pictures[k].ts);
-				sent = copy2area(p0, n0, p1, n1, src, len, 0, 0);
+				sent = ringCopyData(&space, b->data + b->pictures[k].offset, b->pictures[k].size);
 				videoDecEndPut(&videoDec, sent);
 				bytes += sent;
 			}
 		}
 		b->processed += bytes;
-		if (bytes != b->current) {
-			DPRINTF(("%d of %d bytes sent\n", bytes, b->current));
-		}
 	}
 	pthread_mutex_unlock(&b->lock);
 	advanceScan(b);
@@ -385,7 +350,7 @@ void pickBufClear(PickBuf *b)
  * another reference picture after it (STEPBACK_FOUND). Returns -1 when nothing is scanned or the
  * buffer is full.
  */
-int pickBufAddResersely(PickBuf *b, ScanBuf *scan)
+int pickBufAddReversely(PickBuf *b, ScanBuf *scan)
 {
 	int result = 0;
 	int i, n = scan->num;
@@ -434,7 +399,7 @@ int pickBufAddResersely(PickBuf *b, ScanBuf *scan)
  * shown before them is a B-picture, are the newest reference picture and the pictures after it
  * (PICK_NO_REFERENCE). Returns 1 when there is a picture to decode.
  */
-int pickBufOrderResersely(PickBuf *b, int *haveRef)
+int pickBufOrderReversely(PickBuf *b, int *haveRef)
 {
 	int i, last, pending = -1, order, ret;
 	volatile PickEntry *p = b->entries;

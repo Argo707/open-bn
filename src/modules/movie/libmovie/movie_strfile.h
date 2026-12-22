@@ -12,15 +12,7 @@
 /* StrFile.type, from the extension */
 enum {
 	STRFILE_PSS, /* ".pss", ".psm", ".mpg", ".mpeg": an MPEG program stream */
-	STRFILE_MPEG, /* never assigned */
 	STRFILE_GIGAPO /* ".gigapo": never opened */
-};
-
-/* StrFile.mode */
-enum {
-	STRFILE_READ,
-	STRFILE_WRITE,
-	STRFILE_UPDATE
 };
 
 typedef struct {
@@ -31,21 +23,21 @@ typedef struct {
 	int busy; /* a thread holds the file (strFileWaitAndLockAccess) */
 	pthread_mutex_t access, wait;
 	pthread_cond_t available;
-	int mode, fd;
+	int fd;
 	long long size;
 	unsigned headerSize; /* the bytes before the stream, from a "PS2S" header */
 	int reverse; /* read the file backwards, one read unit at a time */
 	long long start; /* where the read starts */
-	long long remaining, readBytes, written;
+	long long remaining, readBytes;
 } StrFile;
 
-void GetFileExtention(char *ext, const char *name);
-int strFileInitStrFile(StrFile *f, const char *name, int mode);
-int strFileTerm(StrFile *f);
+void getFileExtension(char *ext, const char *name);
+int strFileInitStrFile(StrFile *f, const char *name);
 int strFileOpenAndGetFileSize(StrFile *f);
 int strFileClose(StrFile *f);
+long long strFileSeek(StrFile *f, long long pos, int whence);
+int strFileReadData(StrFile *f, void *buf, int size);
 int strFileRead(StrFile *f, void *buf, int size);
-int strFileWrite(StrFile *f, const void *buf, int size);
 void strFileWaitAndLockAccess(StrFile *f);
 void strFileUnlockAccess(StrFile *f);
 

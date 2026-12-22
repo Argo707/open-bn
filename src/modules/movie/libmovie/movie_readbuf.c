@@ -15,7 +15,6 @@ void readBufCreate(ReadBuf *b)
 
 void readBufClear(ReadBuf *b)
 {
-	b->total = 0;
 	b->filePos = 0;
 	b->put = 0;
 	b->count = 0;
@@ -34,7 +33,7 @@ int readBufBeginPut(ReadBuf *b, unsigned char **p, int size)
 
 	pthread_mutex_lock(&b->lock);
 	free = b->size - b->count;
-	if (g_movieStatus.state == MOVIE_STATE_FAST_REVERSE || g_stepBackStatus == STEPBACK_SCAN) {
+	if (READING_BACKWARDS()) {
 		if (free >= size)
 			*p = b->data + (b->put - b->count - size + b->size) % b->size;
 		else {
@@ -57,10 +56,9 @@ int readBufEndPut(ReadBuf *b, int size, long long pos, int eof)
 {
 	pthread_mutex_lock(&b->lock);
 	b->filePos = pos;
-	if (g_movieStatus.state != MOVIE_STATE_FAST_REVERSE && g_stepBackStatus != STEPBACK_SCAN)
+	if (!READING_BACKWARDS())
 		b->put = (b->put + size) % b->size;
 	b->count += size;
-	b->total += size;
 	b->eof = eof;
 	pthread_mutex_unlock(&b->lock);
 	return size;
@@ -78,7 +76,7 @@ int readBufBeginGet(ReadBuf *b, unsigned char **p)
 
 	pthread_mutex_lock(&b->lock);
 	*p = 0;
-	if (g_movieStatus.state == MOVIE_STATE_FAST_REVERSE || g_stepBackStatus == STEPBACK_SCAN) {
+	if (READING_BACKWARDS()) {
 		if (b->count < READ_UNIT) {
 			if (b->eof) {
 				size = b->count;
@@ -124,7 +122,7 @@ int readBufBeginGet(ReadBuf *b, unsigned char **p)
 int readBufEndGet(ReadBuf *b, int size)
 {
 	pthread_mutex_lock(&b->lock);
-	if (g_movieStatus.state == MOVIE_STATE_FAST_REVERSE || g_stepBackStatus == STEPBACK_SCAN)
+	if (READING_BACKWARDS())
 		b->put = (b->put - size + b->size) % b->size;
 	b->count -= size;
 	pthread_mutex_unlock(&b->lock);
@@ -138,7 +136,7 @@ long long readBufGetFilePos(ReadBuf *b, int index)
 	int last = b->put % b->size;
 	int offset;
 
-	if (g_movieStatus.state == MOVIE_STATE_FAST_REVERSE || g_stepBackStatus == STEPBACK_SCAN) {
+	if (READING_BACKWARDS()) {
 		offset = (index - first + b->size) % b->size;
 		return b->filePos + offset;
 	}
@@ -146,23 +144,4 @@ long long readBufGetFilePos(ReadBuf *b, int index)
 	if (!offset)
 		offset = b->size;
 	return b->filePos - offset;
-}
-
-/* Splits the size bytes at p into the part up to the end of the ring and the part from its start. */
-void readBufBeginDevideRing(ReadBuf *b, unsigned char **p0, int *n0, unsigned char **p1, int *n1, unsigned char *p,
-    int size)
-{
-	int left = b->data + b->size - p;
-
-	if (left >= size) {
-		*p0 = p;
-		*n0 = size;
-		*p1 = 0;
-		*n1 = 0;
-	} else {
-		*p0 = p;
-		*n0 = left;
-		*p1 = b->data;
-		*n1 = size - left;
-	}
 }

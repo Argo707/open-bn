@@ -5,89 +5,55 @@
 #include "movie_strfile.h"
 #include "libmovie.h"
 #include "movie_videodec.h"
-#include "lib/scepfsd.h"
 #include <unistd.h>
 
 #define SEARCH_SIZE 65536
 #define SEARCH_OVERLAP 32 /* so that a header across two blocks is seen whole */
-#define PES_PTS_END 11 /* from the stream id to the end of the PTS */
-
-static int readData(StrFile *f, unsigned char *p, int size)
-{
-	if (!f->pfs)
-		return read(f->fd, p, size);
-	return scepfsRead(f->fd, p, size);
-}
-
-static long long seekData(StrFile *f, long long pos)
-{
-	if (f->pfs)
-		return scepfsLseek64(f->fd, pos, SEEK_SET);
-	return lseek(f->fd, pos, SEEK_SET);
-}
 
 /*
- * Reads the PTS of the PES header that follows in the file, from its packet length on; valid is 0
- * when the header has none. getPts does the same in memory.
+ * A PES header, from its packet length on, holds at PES_PTS a PTS of 33 bits in three parts: 3 bits
+ * in a byte, after a prefix, then 15 bits in each of two halfwords. Each part ends with a marker bit.
  */
-static int readPts(StrFile *f, long long *pts, int *valid)
+#define PES_PTS 5
+#define PTS_SIZE 5
+#define PES_PTS_END (1 + PES_PTS + PTS_SIZE) /* from the stream id */
+#define PTS_PREFIX_SHIFT 4
+#define PTS_PREFIX_ALONE 2
+#define PTS_PREFIX_WITH_DTS 3
+#define PTS_HIGH_MASK 7
+#define PTS_PART_BITS 15
+#define PTS_MARKER 1 /* always set */
+
+/* Reads the PTS of the PES header at header, from its packet length on; returns 0 when it has none. */
+static int getPts(const unsigned char *header, long long *pts)
 {
-	unsigned char buf[SEARCH_SIZE], part[5];
-	int size;
-	unsigned char mode;
+	const unsigned char *field = header + PES_PTS;
+	int prefix = field[0] >> PTS_PREFIX_SHIFT;
+	int high = field[0], middle = (field[1] << 8) | field[2], low = (field[3] << 8) | field[4];
 
-	*valid = 1;
-	size = readData(f, buf, SEARCH_SIZE);
-	mode = buf[5] >> 4; /* '0010': PTS, '0011': PTS and DTS */
-	part[0] = (buf[5] & 14) >> 1;
-	part[1] = buf[6];
-	part[2] = buf[7] >> 1;
-	part[3] = buf[8];
-	part[4] = buf[9] >> 1;
-	*pts = ((long long)part[0] << 30) + (part[1] << 22) + (part[2] << 15) + (part[3] << 7) + part[4];
-	if (size < PES_PTS_END - 1) /* the file ends in the header */
-		*valid = 0;
-	if (mode != 2 && mode != 3)
-		*valid = 0;
-	if (!(buf[5] & 1) || !(buf[7] & 1) || !(buf[9] & 1)) /* the marker bits */
-		*valid = 0;
-	return size;
-}
-
-static int getPts(unsigned char *buf, long long *pts, int *valid)
-{
-	unsigned char part[5];
-	unsigned char mode;
-
-	*valid = 1;
-	mode = buf[5] >> 4;
-	part[0] = (buf[5] & 14) >> 1;
-	part[1] = buf[6];
-	part[2] = buf[7] >> 1;
-	part[3] = buf[8];
-	part[4] = buf[9] >> 1;
-	*pts = ((long long)part[0] << 30) + (part[1] << 22) + (part[2] << 15) + (part[3] << 7) + part[4];
-	if (mode != 2 && mode != 3)
-		*valid = 0;
-	if (!(buf[5] & 1) || !(buf[7] & 1) || !(buf[9] & 1))
-		*valid = 0;
-	return 0;
+	if (prefix != PTS_PREFIX_ALONE && prefix != PTS_PREFIX_WITH_DTS)
+		return 0;
+	if (!(high & middle & low & PTS_MARKER))
+		return 0;
+	*pts = (high >> 1) & PTS_HIGH_MASK;
+	*pts = (*pts << PTS_PART_BITS) | (middle >> 1);
+	*pts = (*pts << PTS_PART_BITS) | (low >> 1);
+	return 1;
 }
 
 /*
  * Returns the PTS of the last video packet of the file, searching it backwards a block at a time;
  * 0 when there is none or the file cannot be read.
  */
-long long movieGetMovieAlltime(const char *name)
+long long movieReadDuration(const char *name)
 {
 	StrFile file;
 	unsigned char data[SEARCH_SIZE];
 	long long pts;
-	int valid;
 	long long last = 0;
 	long long pos;
 
-	if (strFileInitStrFile(&file, name, STRFILE_READ) < 0)
+	if (strFileInitStrFile(&file, name) < 0)
 		return 0;
 	if (strFileOpenAndGetFileSize(&file) < 0)
 		return 0;
@@ -97,8 +63,8 @@ long long movieGetMovieAlltime(const char *name)
 		long long end = pos + SEARCH_OVERLAP < file.size ? pos + SEARCH_OVERLAP : file.size;
 		int size = end < SEARCH_SIZE ? end : SEARCH_SIZE;
 		pos = end - size;
-		seekData(&file, pos);
-		size = readData(&file, data, size);
+		strFileSeek(&file, pos, SEEK_SET);
+		size = strFileReadData(&file, data, size);
 		if (size <= 0)
 			break;
 		zeros = 0;
@@ -118,16 +84,11 @@ long long movieGetMovieAlltime(const char *name)
 				if (zeros == 2 && ones == 1) {
 					zeros = 0;
 					ones = 0;
-					if (data[i] >= VIDEO_STREAM && data[i] <= VIDEO_STREAM_LAST) {
-						if (i + PES_PTS_END >= size) {
-							seekData(&file, pos + i + 1);
-							readPts(&file, &pts, &valid);
-						} else
-							getPts(data + (i + 1), &pts, &valid);
-						if (valid == 1) {
-							last = pts;
-							found = 1;
-						}
+					/* A header cut by the end of the block was whole in the block searched before */
+					if (code >= VIDEO_STREAM && code <= VIDEO_STREAM_LAST && i + PES_PTS_END <= size
+					    && getPts(data + i + 1, &pts)) {
+						last = pts;
+						found = 1;
 					}
 				} else {
 					zeros = 0;

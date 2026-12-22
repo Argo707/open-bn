@@ -51,10 +51,11 @@ int sceMpegCreate(sceMpeg *mpeg, void *work, int size)
 {
 	unsigned char *aligned = (unsigned char *)(((unsigned int)work + 3) / 4 * 4);
 	MpegDecoder *d = ps2spr_ptr;
+	int view;
 
 	mpeg->decoder = d;
 	ps2spr_ptr_p = (void *)(((unsigned int)(d + 1) + QWORD_SIZE - 1) / QWORD_SIZE * QWORD_SIZE);
-	_alalcInit(&d->work, aligned, size - (aligned - (unsigned char *)work));
+	_workInit(&d->work, aligned, size - (aligned - (unsigned char *)work));
 	mpeg->width = 0;
 	mpeg->height = 0;
 	mpeg->frameCount = 0;
@@ -87,7 +88,7 @@ int sceMpegCreate(sceMpeg *mpeg, void *work, int size)
 	d->callbacks[sceMpegCbBackground].func = 0;
 	d->callbacks[sceMpegCbTimeStamp].func = 0;
 	d->callbacks[sceMpegCbStr].func = 0;
-	d->streams = _alalcAlloc(d, &d->work, MPEG_MAX_STREAMS * sizeof(MpegStream), 8);
+	d->streams = _workAlloc(d, &d->work, MPEG_MAX_STREAMS * sizeof(MpegStream), 8);
 	d->streamCount = 0;
 	d->buffers[0] = 0;
 	d->buffers[1] = 0;
@@ -107,16 +108,12 @@ int sceMpegCreate(sceMpeg *mpeg, void *work, int size)
 	_clearOnce(d);
 	sceMpegReset(mpeg);
 	sceMpegClearRefBuff(mpeg);
-	d->refs[REFS_FRAME].forward = &d->pictures[0];
-	d->refs[REFS_FRAME].backward = &d->pictures[1];
-	d->refs[REFS_FRAME].auxiliary = &d->pictures[2];
-	d->refs[TOP_FIELD].forward = &d->pictures[3];
-	d->refs[TOP_FIELD].backward = &d->pictures[4];
-	d->refs[TOP_FIELD].auxiliary = &d->pictures[5];
-	d->refs[BOTTOM_FIELD].forward = &d->pictures[6];
-	d->refs[BOTTOM_FIELD].backward = &d->pictures[7];
-	d->refs[BOTTOM_FIELD].auxiliary = &d->pictures[8];
-	_alalcSetDynamic(&d->work);
+	for (view = 0; view < REF_VIEWS; view++) {
+		d->refs[view].forward = &d->pictures[view][0];
+		d->refs[view].backward = &d->pictures[view][1];
+		d->refs[view].auxiliary = &d->pictures[view][2];
+	}
+	_workSetDynamic(&d->work);
 	d->scratch = ps2spr_ptr_p;
 	return 1;
 }
@@ -339,7 +336,7 @@ void sceSetPtm(sceMpeg *mpeg, long long ptm)
 	d->hasPtm = PTM_SET;
 }
 
-void _alalcInit(Alalc *area, unsigned char *base, unsigned int size)
+void _workInit(WorkArea *area, unsigned char *base, unsigned int size)
 {
 	area->base = base;
 	area->size = size;
@@ -347,17 +344,17 @@ void _alalcInit(Alalc *area, unsigned char *base, unsigned int size)
 	area->dynamic = base;
 }
 
-void _alalcSetDynamic(Alalc *area)
+void _workSetDynamic(WorkArea *area)
 {
 	area->dynamic = area->next;
 }
 
-void _alalcFree(Alalc *area)
+void _workFree(WorkArea *area)
 {
 	area->next = area->dynamic;
 }
 
-void *_alalcAlloc(MpegDecoder *d, Alalc *area, unsigned int size, unsigned int align)
+void *_workAlloc(MpegDecoder *d, WorkArea *area, unsigned int size, unsigned int align)
 {
 	unsigned char *p = (unsigned char *)(((unsigned int)area->next + align - 1) / align * align);
 
@@ -368,11 +365,6 @@ void *_alalcAlloc(MpegDecoder *d, Alalc *area, unsigned int size, unsigned int a
 		p = 0;
 	}
 	return p;
-}
-
-int _alalcRest(Alalc *area)
-{
-	return area->base + area->size - area->next;
 }
 
 /*
@@ -386,7 +378,7 @@ static int getPicture(sceMpeg *mpeg)
 	int result = 0;
 
 	d->end = 0;
-	if ((unsigned int)d->image & 63) {
+	if ((unsigned int)d->image % PICTURE_ALIGN) {
 		_Error1(d, "image buffer needs to be aligned to 64byte boundary(0x%08x)", (unsigned int)d->image);
 		return -1;
 	}

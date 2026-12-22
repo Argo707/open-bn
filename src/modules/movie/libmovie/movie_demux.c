@@ -4,10 +4,13 @@
  */
 
 #include "movie_data.h"
-#include "movie_debug.h"
 #include <string.h>
 
 #define PACK_HEADER_SIZE 14 /* without its stuffing bytes */
+/* Whether the byte after the start code has the '01' of an MPEG-2 pack header */
+#define PACK_IS_MPEG2(byte) ((byte) >> 6 == 1)
+/* pack_stuffing_length, in the last byte of the pack header */
+#define PACK_STUFFING(byte) ((byte) & 7)
 #define PROGRAM_END_SIZE 4 /* the end code of the stream */
 
 static void demuxData(Demux *d, int limit);
@@ -55,18 +58,14 @@ void demuxDemux(Demux *d, int limit)
  */
 static int checkPack(unsigned char *data, int size, int offset)
 {
-	int valid = 1, stuffing, next;
-	int x = offset + START_CODE_SIZE;
+	int valid = 1;
+	int next = offset + PACK_HEADER_SIZE + PACK_STUFFING(data[offset + PACK_HEADER_SIZE - 1]);
 
-	if ((data[x] >> 6) != 1) /* the '01' of MPEG-2 */
+	if (!PACK_IS_MPEG2(data[offset + START_CODE_SIZE]))
 		valid = 0;
-	stuffing = data[offset + PACK_HEADER_SIZE - 1] & 7; /* pack_stuffing_length, in the last byte */
-	next = offset + PACK_HEADER_SIZE;
-	next += stuffing;
 	if (data[next] || data[next + 1] || data[next + 2] != 1)
 		valid = 0;
-	next += 3; /* the 00 00 01 of the next start code */
-	if (next > size)
+	if (next + START_CODE_PREFIX_SIZE > size)
 		valid = -1;
 	return valid;
 }
@@ -74,24 +73,17 @@ static int checkPack(unsigned char *data, int size, int offset)
 /* Returns the offset of the first valid pack header, -1 when there is none. */
 static int findPack(unsigned char *data, int size)
 {
-	int result = 0, offset = 0, i;
-	unsigned char *p = data;
+	int offset;
 
-	for (;;) {
+	for (offset = 0; offset + START_CODE_SIZE <= size; offset++) {
+		unsigned char *p = data + offset;
 		if (!p[0] && !p[1] && p[2] == 1 && p[3] == CODE_PACK) {
-			result = checkPack(data, size, offset);
-			if (result == 0) {
-				for (i = 0; i < 32; i++)
-					DPRINTF(("%02x ", p[i]));
-			} else
-				break;
+			int valid = checkPack(data, size, offset);
+			if (valid)
+				return valid == 1 ? offset : -1;
 		}
-		offset++;
-		p++;
-		if (offset + START_CODE_SIZE > size)
-			break;
 	}
-	return result == 1 ? offset : -1;
+	return -1;
 }
 
 /* Demuxes the next data of the read ring, and moves the state on at the end of the data. */
@@ -125,27 +117,28 @@ static void demuxData(Demux *d, int limit)
 		size = readBufBeginGet(&g_readBuf, &data);
 		if (d->state != DEMUX_DRAINING && size > 0) {
 			d->state = DEMUX_RUNNING;
-			if (g_movieStatus.state == MOVIE_STATE_FAST_REVERSE || g_stepBackStatus == STEPBACK_SCAN) {
-				unsigned char *p0, *p1, *src;
-				int n0, n1, len, offset;
-				readBufBeginDevideRing(&g_readBuf, &p0, &n0, &p1, &n1, data, size);
-				if (n0 >= READ_UNIT || !n1) {
-					src = p0;
-					len = n0;
+			if (READING_BACKWARDS()) {
+				RingSpan span;
+				unsigned char *src;
+				int len, offset;
+				ringMakeSpan(&span, g_readBuf.data, g_readBuf.size, data, size);
+				/* Search in one piece the unit that wraps around the ring */
+				if (span.firstSize >= READ_UNIT || !span.secondSize) {
+					src = span.first;
+					len = span.firstSize;
 				} else {
-					memcpy(g_codeSearchBuf, p0, n0);
-					memcpy(g_codeSearchBuf + n0, p1, READ_UNIT - n0);
-					len = n0 + n1;
-					if (len > READ_UNIT)
-						len = READ_UNIT;
+					memcpy(g_codeSearchBuf, span.first, span.firstSize);
+					memcpy(g_codeSearchBuf + span.firstSize, span.second,
+					    READ_UNIT - span.firstSize);
+					len = size < READ_UNIT ? size : READ_UNIT;
 					src = g_codeSearchBuf;
 				}
 				offset = findPack(src, len);
 				if (offset >= 0) {
-					if (offset < n0)
-						data = p0 + offset;
+					if (offset < span.firstSize)
+						data = span.first + offset;
 					else
-						data = p1 + offset - n0;
+						data = span.second + offset - span.firstSize;
 					size -= offset;
 				} else {
 					d->state = DEMUX_ERROR;
@@ -164,8 +157,7 @@ static void demuxData(Demux *d, int limit)
 				VIDEO_DEC_END(&videoDec);
 				return;
 			}
-			if ((g_movieStatus.state == MOVIE_STATE_FAST_REVERSE || g_stepBackStatus == STEPBACK_SCAN)
-			    && d->processed && used != size) {
+			if (READING_BACKWARDS() && d->processed && used != size) {
 				d->state = DEMUX_ERROR;
 				movieSetMovieErr(MOVIE_ERR_DEMUX_PARTIAL);
 				VIDEO_DEC_END(&videoDec);
@@ -178,10 +170,10 @@ static void demuxData(Demux *d, int limit)
 			}
 			if (g_stepBackStatus == STEPBACK_SCAN) {
 				scanBufScanPicture(&g_scanBuf);
-				pickBufAddResersely(&g_pickBuf, &g_scanBuf);
+				pickBufAddReversely(&g_pickBuf, &g_scanBuf);
 			}
 			d->packetResult = packetPostProcessForDemux(&g_moviePacketInfo);
-			if (g_movieStatus.state == MOVIE_STATE_FAST_REVERSE || g_stepBackStatus == STEPBACK_SCAN)
+			if (READING_BACKWARDS())
 				consumed = size;
 			else
 				consumed = used;

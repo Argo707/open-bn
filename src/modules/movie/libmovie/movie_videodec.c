@@ -4,10 +4,6 @@
  */
 
 #include "movie_data.h"
-#include <string.h>
-
-static int copyVideoData(unsigned char *d0, int dn0, unsigned char *d1, int dn1, unsigned char *s0, int sn0,
-    unsigned char *s1, int sn1);
 
 int videoDecCreate(VideoDec *dec, void *work, int size, unsigned char *data, void *tags, int count, TimeStamp *ts,
     int tsSize)
@@ -28,20 +24,15 @@ int videoDecCreate(VideoDec *dec, void *work, int size, unsigned char *data, voi
 	return 0;
 }
 
-void videoDecSetDecodeMode(VideoDec *dec, int i, int p, int b)
-{
-	sceMpegSetDecodeMode(&dec->mpeg, i, p, b);
-}
-
 int videoDecSetStream(VideoDec *dec, int type, int ch, sceMpegStrCallback cb, void *arg)
 {
 	sceMpegAddStrCallback(&dec->mpeg, type, ch, cb, arg);
 	return 0;
 }
 
-void videoDecBeginPut(VideoDec *dec, unsigned char **p0, int *n0, unsigned char **p1, int *n1)
+void videoDecBeginPut(VideoDec *dec, RingSpan *span)
 {
-	viBufBeginPut(&dec->vibuf, p0, n0, p1, n1);
+	viBufBeginPut(&dec->vibuf, span);
 }
 
 void videoDecEndPut(VideoDec *dec, int size)
@@ -60,6 +51,7 @@ int videoDecDelete(VideoDec *dec)
 	viBufDelete(&dec->vibuf);
 	if (g_mpegInited)
 		sceMpegDelete(&dec->mpeg);
+	g_mpegInited = 0;
 	return 0;
 }
 
@@ -80,32 +72,17 @@ int videoDecPutTs(VideoDec *dec, long long pts, long long dts, unsigned char *pt
 	return viBufPutTs(&videoDec.vibuf, &ts);
 }
 
-int videoDecInputCount(VideoDec *dec)
-{
-	return viBufCount(&dec->vibuf);
-}
-
-int videoDecInputSpaceCount(VideoDec *dec)
-{
-	unsigned char *p0, *p1;
-	int n0, n1;
-
-	videoDecBeginPut(dec, &p0, &n0, &p1, &n1);
-	return n0 + n1;
-}
-
 /* Ends the video with a sequence end code and rounds it up to a whole block; returns 0 when there is no room. */
 int videoDecFlush(VideoDec *dec)
 {
 	unsigned char end[] = { 0, 0, 1, CODE_SEQUENCE_END };
-	unsigned char *p0, *p1;
-	int n0, n1, len;
+	RingSpan space;
 
-	videoDecBeginPut(dec, &p0, &n0, &p1, &n1);
-	if (n0 + n1 < START_CODE_SIZE)
+	videoDecBeginPut(dec, &space);
+	if (RING_SPAN_SIZE(&space) < START_CODE_SIZE)
 		return 0;
-	len = copyVideoData(p0, n0, p1, n1, end, START_CODE_SIZE, 0, 0);
-	videoDecEndPut(&videoDec, len); /* the global videoDec, not dec, as in videoDecPutTs */
+	videoDecEndPut(&videoDec,
+	    ringCopyData(&space, end, START_CODE_SIZE)); /* the global videoDec, not dec, as in videoDecPutTs */
 	viBufFlush(&dec->vibuf);
 	return 1;
 }
@@ -171,31 +148,10 @@ int mpegTS(sceMpeg *mpeg, sceMpegCbData *data, void *arg)
 	return 1;
 }
 
-/* Work done while the IPU decodes: the conversion of mono audio. */
+/* Work done while the IPU converts a picture to RGB: the conversion of mono audio. */
 int mpegBackground(sceMpeg *mpeg, sceMpegCbData *data, void *arg)
 {
 	if (audioDec.type == AUDIO_TYPE_PSS && audioDec.header.channels == PSS_AUDIO_MONO)
 		audioDecConvertMonoToStereo(&audioDec);
 	return 1;
-}
-
-/* As copy2area: copies the two parts s0, s1 into the two parts d0, d1, or nothing when they do not fit. */
-static int copyVideoData(unsigned char *d0, int dn0, unsigned char *d1, int dn1, unsigned char *s0, int sn0,
-    unsigned char *s1, int sn1)
-{
-	if (dn0 + dn1 < sn0 + sn1)
-		return 0;
-	if (sn0 >= dn0) {
-		memcpy(d0, s0, dn0);
-		memcpy(d1, s0 + dn0, sn0 - dn0);
-		memcpy(d1 + sn0 - dn0, s1, sn1);
-	} else if (sn1 >= dn0 - sn0) {
-		memcpy(d0, s0, sn0);
-		memcpy(d0 + sn0, s1, dn0 - sn0);
-		memcpy(d1, s1 + dn0 - sn0, sn1 - (dn0 - sn0));
-	} else {
-		memcpy(d0, s0, sn0);
-		memcpy(d0 + sn0, s1, sn1);
-	}
-	return sn0 + sn1;
 }
