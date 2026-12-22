@@ -56,8 +56,8 @@ order, with its compiler flags.
 The build adds `-Isrc`. A header in the same folder is included by name
 (`#include "gm_packet.h"`); a header in another folder by its path from `src/`
 (`#include "gfx/vec.h"`). Each header sits next to the `.cpp` that implements it.
-The program `programs/pfsd/` is the exception: its units have folders of the program on the include
-path and include those headers by name. `lib/scepfsd.c` includes the `protocol.h` of `pfsd` by path, and
+The module `modules/movie/` and the program `programs/pfsd/` are the exceptions: their units have folders of
+the target on the include path and include those headers by name. `lib/scepfsd.c` includes the `protocol.h` of `pfsd` by path, and
 `protocol.h` includes `hdd/hddio.h` by path.
 `#pragma implementation "x.h"` always names the header without its folder,
 otherwise g++ 2.95 does not pair it with the header's `#pragma interface`.

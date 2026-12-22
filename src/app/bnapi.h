@@ -13,7 +13,7 @@ struct __amx;
 namespace BNAPI {
 void BeginFullScreen();
 void EndFullScreen();
-void BeginFrame();
+int BeginFrame();
 void EndFrame();
 void FlushFontCache();
 void FlushTextureGSCache();
