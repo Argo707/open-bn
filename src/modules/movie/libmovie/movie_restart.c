@@ -58,10 +58,14 @@ int restartAdjustData(MovieRestart *r, MovieStatus *status, StrFile *f, Demux *d
 			status->time = pic.time;
 		if (g_movieStatus.audio && g_moviePacketInfo.audio) {
 			long long offset;
-			packetGetRestartAudioPacket2(&g_moviePacketInfo, &packet, pic.filePos);
-			offset = packet.offset;
-			r->skip = (offset + AUDIO_BLOCK - 1) / AUDIO_BLOCK * AUDIO_BLOCK - offset;
-			r->audioPos = packet.position;
+			if (packetGetRestartAudioPacket2(&g_moviePacketInfo, &packet, pic.filePos)) {
+				offset = packet.offset;
+				r->skip = (offset + AUDIO_BLOCK - 1) / AUDIO_BLOCK * AUDIO_BLOCK - offset;
+				r->audioPos = packet.position;
+			} else {
+				r->skip = 0;
+				r->audioPos = r->intra.filePos;
+			}
 		}
 		if (r->state == MOVIE_STATE_FAST_REVERSE) {
 			long long pos = r->intra.filePos + READ_UNIT;

@@ -132,7 +132,10 @@ void _sequenceHeader(MpegDecoder *d)
 	_initSeq(d->owner);
 }
 
-/* Sets the defaults of MPEG-1 and allocates the three picture buffers again when the size changes. */
+/*
+ * Sets the defaults of MPEG-1 and allocates the three picture buffers again when the size changes; ends the decoding
+ * when they do not fit in the work area.
+ */
 void _initSeq(sceMpeg *mpeg)
 {
 	MpegDecoder *d = mpeg->decoder;
@@ -159,11 +162,17 @@ void _initSeq(sceMpeg *mpeg)
 	if (width != mpeg->width || height != mpeg->height) {
 		mpeg->width = width;
 		mpeg->height = height;
-		size = width * (unsigned int)MB_BYTES * height / (MB_PIXELS * MB_PIXELS);
+		size = d->mbWidth * rows * MB_BYTES;
 		_alalcFree(&d->work);
 		d->buffers[0] = _alalcAlloc(d, &d->work, size, 64);
 		d->buffers[1] = _alalcAlloc(d, &d->work, size, 64);
 		d->buffers[2] = _alalcAlloc(d, &d->work, size, 64);
+		if (!d->buffers[0] || !d->buffers[1] || !d->buffers[2]) {
+			mpeg->width = mpeg->height = 0;
+			d->tooLarge = 1;
+			d->end = 1;
+			return;
+		}
 		initBuffers(&d->pictures[0], &d->pictures[1], &d->pictures[2], &d->pictures[3], &d->pictures[4],
 		    &d->pictures[5], &d->pictures[6], &d->pictures[7], &d->pictures[8], d->buffers[0], d->buffers[1],
 		    d->buffers[2], width, height);

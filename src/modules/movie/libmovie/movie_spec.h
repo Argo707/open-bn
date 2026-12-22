@@ -36,10 +36,11 @@ enum {
 	MOVIE_ERR_MOUNT = -53120, /* the PFS partition of the file */
 	MOVIE_ERR_UMOUNT = -53121,
 	MOVIE_ERR_MPEG = -53130, /* sceMpegInit or sceMpegCreate failed */
+	MOVIE_ERR_SIZE = -53131, /* the pictures are too large, as 720x576 */
 	MOVIE_ERR_DEMUX_PARTIAL = -53190, /* backwards, the demuxer did not take a whole read unit */
 	MOVIE_ERR_NO_PACK = -53196, /* backwards, no pack header in a read unit */
 	MOVIE_ERR_DEMUX = -53200, /* the demuxer took nothing */
-	MOVIE_ERR_AUDIO = -53500 /* the PSS audio header is missing, or not PCM at 48 kHz with a 512-byte interleave */
+	MOVIE_ERR_AUDIO = -53500 /* the PSS audio header is missing, or of a format that is not played */
 };
 
 typedef struct {

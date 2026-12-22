@@ -23,32 +23,36 @@
 #define STREAM_READ_UNIT 65536
 #define SECTOR_SIZE 2048
 
-/* Returns the size of the header to skip: the third word of a "PS2S" header, 0 without one, -1 on error. */
-static unsigned readHeaderSize(StrFile *f)
+/* Closes the descriptor of f. */
+static int closeFile(StrFile *f)
+{
+	int result = f->pfs ? scepfsClose(f->fd) : close(f->fd);
+
+	f->fd = -1;
+	return result;
+}
+
+/* Sets the size of the header to skip: the third word of a "PS2S" header, 0 without one. Returns -1 on error. */
+static int readHeaderSize(StrFile *f)
 {
 	static unsigned header[64];
 	long long pos;
 	int n;
-	unsigned size = 0;
 
 	if (f->pfs)
 		pos = scepfsLseek64(f->fd, 0, SEEK_SET);
 	else
 		pos = lseek(f->fd, 0, SEEK_SET);
-	if (pos < 0) {
-		close(f->fd);
-		f->fd = -1;
+	if (pos < 0)
 		return -1;
-	}
 	if (f->pfs)
 		n = scepfsRead(f->fd, header, PS2S_HEADER_SIZE);
 	else
 		n = read(f->fd, header, PS2S_HEADER_SIZE);
 	if (n < 0)
 		return -1;
-	if (header[0] == PS2S_MAGIC)
-		size = header[2];
-	return size;
+	f->headerSize = n == PS2S_HEADER_SIZE && header[0] == PS2S_MAGIC ? header[2] : 0;
+	return 0;
 }
 
 /* Sets f up for the file name; -1 for an unknown extension. */
@@ -58,10 +62,10 @@ int strFileInitStrFile(StrFile *f, const char *name, int mode)
 
 	strcpy(f->name, name);
 	GetFileExtention(f->extension, name);
-	if (!strcmp(f->extension, ".pss") || !strcmp(f->extension, ".psm") || !strcmp(f->extension, ".mpg")
-	    || !strcmp(f->extension, ".mpeg"))
+	if (!strcasecmp(f->extension, ".pss") || !strcasecmp(f->extension, ".psm") || !strcasecmp(f->extension, ".mpg")
+	    || !strcasecmp(f->extension, ".mpeg"))
 		f->type = STRFILE_PSS;
-	else if (!strcmp(f->extension, ".gigapo"))
+	else if (!strcasecmp(f->extension, ".gigapo"))
 		f->type = STRFILE_GIGAPO;
 	else
 		return -1;
@@ -135,8 +139,9 @@ int strFileOpenAndGetFileSize(StrFile *f)
 			f->size = scepfsLseek64(f->fd, 0, SEEK_END);
 		else
 			f->size = lseek(f->fd, 0, SEEK_END);
+		if (f->size >= 0 && (readHeaderSize(f) < 0 || f->headerSize > f->size)) /* or cut in the header */
+			f->size = -1;
 		if (f->size >= 0) {
-			f->headerSize = readHeaderSize(f);
 			f->start = f->headerSize;
 			f->remaining = f->size - f->headerSize;
 			if (f->pfs)
@@ -146,8 +151,7 @@ int strFileOpenAndGetFileSize(StrFile *f)
 		}
 		if (f->size < 0) {
 			movieSetMovieErr(MOVIE_ERR_SEEK);
-			close(f->fd);
-			f->fd = -1;
+			closeFile(f);
 			return -1;
 		}
 	}
@@ -156,20 +160,9 @@ int strFileOpenAndGetFileSize(StrFile *f)
 
 int strFileClose(StrFile *f)
 {
-	int result;
-
-	if (f->type == STRFILE_PSS || f->type == STRFILE_MPEG) {
-		if (f->fd >= 0) {
-			if (f->pfs)
-				result = scepfsClose(f->fd);
-			else
-				result = close(f->fd);
-			if (result) {
-				movieSetMovieErr(MOVIE_ERR_CLOSE);
-				return -1;
-			}
-		}
-		f->fd = -1;
+	if ((f->type == STRFILE_PSS || f->type == STRFILE_MPEG) && f->fd >= 0 && closeFile(f)) {
+		movieSetMovieErr(MOVIE_ERR_CLOSE);
+		return -1;
 	}
 	return 0;
 }
@@ -261,45 +254,11 @@ void strFileUnlockAccess(StrFile *f)
 	pthread_mutex_unlock(&f->wait);
 }
 
-/* Copies name from its first '.' on into ext. */
+/* Copies the extension of the file name, from its last '.' on, into ext; "" if it has none. */
 void GetFileExtention(char *ext, const char *name)
 {
-	int found = 0;
+	const char *base = strrchr(name, '/');
+	const char *dot = strrchr(base ? base : name, '.');
 
-	while (*name) {
-		if (*name == '.')
-			found = 1;
-		if (found)
-			*ext++ = *name;
-		name++;
-	}
-	*ext = 0;
-}
-
-/*
- * Splits name at its first '.': path gets what is before it, ext the rest, and base what is before
- * it after the last '/' or ':'.
- */
-void GetFileExtention2(char *path, char *ext, char *base, const char *name)
-{
-	char *p = base;
-	int found = 0;
-
-	while (*name) {
-		if (*name == '.')
-			found = 1;
-		if (found)
-			*ext++ = *name;
-		else {
-			*path++ = *name;
-			if (*name == '/' || *name == ':')
-				p = base;
-			else
-				*p++ = *name;
-		}
-		name++;
-	}
-	*path = 0;
-	*ext = 0;
-	*p = 0;
+	strcpy(ext, dot ? dot : "");
 }

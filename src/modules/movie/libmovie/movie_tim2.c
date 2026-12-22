@@ -6,6 +6,7 @@
 #include "movie_tim2.h"
 
 #define TIM2_MAX_VERSION 4
+#define TIM2_CLUT_TYPE_MASK 0x3f /* the other bits of clutType are the storage mode */
 #define TIM2_FILE_HEAD_SIZE 16
 #define TIM2_FILE_HEAD_PADDED 128 /* formatId 1 */
 
@@ -33,8 +34,7 @@ static int parsePicture(TIM2_FILE_HEAD *file, TIM2_PIC_HEAD *pic, MovieTexture *
 		clutPsm = MOVIE_NO_PSM;
 	} else {
 		clut = image + pic->imageSize;
-		/* NOTE: bug: the storage mode bits of clutType are not masked */
-		clutPsm = formats[pic->clutType - 1].psm;
+		clutPsm = formats[(pic->clutType & TIM2_CLUT_TYPE_MASK) - 1].psm;
 	}
 	texture->width = width;
 	texture->height = height;

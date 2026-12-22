@@ -44,8 +44,9 @@ static int readPts(StrFile *f, long long *pts, int *valid)
 	part[2] = buf[7] >> 1;
 	part[3] = buf[8];
 	part[4] = buf[9] >> 1;
-	/* NOTE: bug: computed in int: from 2^31 ticks (6.6 hours) on, bit 32 is lost and bit 31 becomes the sign */
-	*pts = (part[0] << 30) + (part[1] << 22) + (part[2] << 15) + (part[3] << 7) + part[4];
+	*pts = ((long long)part[0] << 30) + (part[1] << 22) + (part[2] << 15) + (part[3] << 7) + part[4];
+	if (size < PES_PTS_END - 1) /* the file ends in the header */
+		*valid = 0;
 	if (mode != 2 && mode != 3)
 		*valid = 0;
 	if (!(buf[5] & 1) || !(buf[7] & 1) || !(buf[9] & 1)) /* the marker bits */
@@ -65,8 +66,7 @@ static int getPts(unsigned char *buf, long long *pts, int *valid)
 	part[2] = buf[7] >> 1;
 	part[3] = buf[8];
 	part[4] = buf[9] >> 1;
-	/* NOTE: bug: computed in int: from 2^31 ticks (6.6 hours) on, bit 32 is lost and bit 31 becomes the sign */
-	*pts = (part[0] << 30) + (part[1] << 22) + (part[2] << 15) + (part[3] << 7) + part[4];
+	*pts = ((long long)part[0] << 30) + (part[1] << 22) + (part[2] << 15) + (part[3] << 7) + part[4];
 	if (mode != 2 && mode != 3)
 		*valid = 0;
 	if (!(buf[5] & 1) || !(buf[7] & 1) || !(buf[9] & 1))
@@ -94,11 +94,12 @@ long long movieGetMovieAlltime(const char *name)
 	pos = file.size;
 	while (pos > 0) {
 		int i, zeros, ones, found = 0;
-		int size = pos - SEARCH_SIZE > 0 ? SEARCH_SIZE : pos;
-		int overlap = pos == file.size ? 0 : SEARCH_OVERLAP;
-		pos -= size - overlap;
+		long long end = pos + SEARCH_OVERLAP < file.size ? pos + SEARCH_OVERLAP : file.size;
+		int size = end < SEARCH_SIZE ? end : SEARCH_SIZE;
+		pos = end - size;
 		seekData(&file, pos);
-		if (!readData(&file, data, size))
+		size = readData(&file, data, size);
+		if (size <= 0)
 			break;
 		zeros = 0;
 		ones = 0;
@@ -118,7 +119,7 @@ long long movieGetMovieAlltime(const char *name)
 					zeros = 0;
 					ones = 0;
 					if (data[i] >= VIDEO_STREAM && data[i] <= VIDEO_STREAM_LAST) {
-						if (i + PES_PTS_END >= SEARCH_SIZE) {
+						if (i + PES_PTS_END >= size) {
 							seekData(&file, pos + i + 1);
 							readPts(&file, &pts, &valid);
 						} else

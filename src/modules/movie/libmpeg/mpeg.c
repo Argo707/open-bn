@@ -103,6 +103,7 @@ int sceMpegCreate(sceMpeg *mpeg, void *work, int size)
 	d->limitP = -1;
 	d->limitB = -1;
 	d->owner = mpeg;
+	d->tooLarge = 0;
 	_clearOnce(d);
 	sceMpegReset(mpeg);
 	sceMpegClearRefBuff(mpeg);
@@ -196,6 +197,12 @@ void sceMpegGetDecodeMode(sceMpeg *mpeg, int *limitI, int *limitP, int *limitB)
 int sceMpegIsEnd(sceMpeg *mpeg)
 {
 	return mpeg->decoder->end;
+}
+
+/* Returns whether the decoding ended because the pictures are too large for the work area. */
+int sceMpegIsTooLarge(sceMpeg *mpeg)
+{
+	return mpeg->decoder->tooLarge;
 }
 
 int sceMpegIsRefBuffEmpty(sceMpeg *mpeg)
@@ -312,7 +319,7 @@ int *sceMpegDispCenterOffX(sceMpeg *mpeg)
 
 int *sceMpegDispCenterOffY(sceMpeg *mpeg)
 {
-	return mpeg->decoder->dispCenterX; /* NOTE: bug: the horizontal offsets, not dispCenterY */
+	return mpeg->decoder->dispCenterY;
 }
 
 int sceSetBrokenLink(sceMpeg *mpeg, int broken)
@@ -386,11 +393,12 @@ static int getPicture(sceMpeg *mpeg)
 	d->outputReady = 0;
 	for (;;) {
 		if (result != -1) {
+			/* Skip a second field on its own, and a picture with the reserved picture_structure 0 */
 			do {
 				type = _nextHeader(d);
 				if (type < 0)
 					return -1;
-			} while (d->pictureStructure != d->firstField && d->mpeg2);
+			} while (d->mpeg2 && (d->pictureStructure != d->firstField || (type && !d->pictureStructure)));
 			if (d->end)
 				return -1;
 		}

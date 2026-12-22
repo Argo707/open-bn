@@ -74,7 +74,8 @@ static int scanPrevious(void)
 		if (file->remaining > 0)
 			ReadOneUnit(file, 0);
 		DemuxSomeData(0);
-	} while (g_stepBackStatus != STEPBACK_FOUND && g_demux.state != DEMUX_END);
+	} while (g_stepBackStatus != STEPBACK_FOUND && g_demux.state != DEMUX_END && g_demux.state != DEMUX_ERROR
+	    && !g_abortRead);
 	return 0;
 }
 

@@ -121,9 +121,9 @@ int InitDataForStartMovie(const char *name)
 	g_firstSeqHeadSize = 0;
 	g_firstSeqHeadFilePos = 0;
 	GetFileExtention(ext, name);
-	if (!strcmp(ext, ".pss") || !strcmp(ext, ".psm"))
+	if (!strcasecmp(ext, ".pss") || !strcasecmp(ext, ".psm"))
 		type = AUDIO_TYPE_PSS;
-	else if (strcmp(ext, ".mpg") && strcmp(ext, ".mpeg") && strcmp(ext, ".gigapo")) {
+	else if (strcasecmp(ext, ".mpg") && strcasecmp(ext, ".mpeg") && strcasecmp(ext, ".gigapo")) {
 		movieSetMovieErr(MOVIE_ERR_FILE_TYPE);
 		return -1;
 	} else

@@ -98,6 +98,17 @@ int scanBufHasData(ScanBuf *b)
 	return b->hasData;
 }
 
+/* Returns the time stamp of the packet that holds the byte at offset of the data, -1 when none does. */
+static int findStamp(ScanBuf *b, int offset)
+{
+	int i;
+
+	for (i = 0; i < b->tsCount; i++)
+		if ((offset + b->size - b->timestamps[i].pos) % b->size < b->timestamps[i].len)
+			return i;
+	return -1;
+}
+
 /*
  * Finds the pictures in the data of the buffer, with the time stamp of the packet each starts
  * in. Returns the bytes of the I-pictures, which are the ones sent on.
@@ -147,40 +158,14 @@ int scanBufScanPicture(ScanBuf *b)
 			        || code == CODE_GROUP)) {
 				int end = p - b->data;
 				int size = end - start;
-				if (size > 0) {
-					int k = -1;
-					/* The time stamp whose bytes hold the end */
-					for (i = 0; i < b->tsCount; i++) {
-						int off = end + b->size - b->timestamps[i].pos;
-						int len = b->timestamps[i].len;
-						if (off % b->size < len) {
-							k = i;
-							break;
-						}
-					}
-					if (k < 0)
-						for (i = 0; i < b->tsCount; i++)
-							DPRINTF(
-							    ("%d %d\n", b->timestamps[i].pos, b->timestamps[i].len));
+				int k = findStamp(b, end);
+				if (size > 0 && k >= 0) { /* without a time stamp the last packet is unknown */
 					b->pictures[b->num].type = type;
 					b->pictures[b->num].offset = start;
 					b->pictures[b->num].size = size;
 					((ScanPicture *)b->pictures)[b->num].ts = *(TimeStamp *)&b->last;
 					b->pictures[b->num].packetOffset = start - b->last.pos;
-					if (type == I_TYPE)
-						b->pictures[b->num].selected = 1;
-					else if (type == P_TYPE)
-						b->pictures[b->num].selected = 0;
-					else if (type == B_TYPE)
-						b->pictures[b->num].selected = 0;
-					else if (type == D_TYPE)
-						b->pictures[b->num].selected = 0;
-					else
-						b->pictures[b->num].selected = 0;
-					/*
-					 * NOTE: bug: here and at the picture start, k is -1 when no time stamp
-					 * covers the offset
-					 */
+					b->pictures[b->num].selected = type == I_TYPE;
 					b->pictures[b->num].lastPos = b->timestamps[k].filePos;
 					b->pictures[b->num].lastSize = b->timestamps[k].packetSize;
 					b->pictures[b->num].lastLength = end - b->timestamps[k].pos;
@@ -199,36 +184,19 @@ int scanBufScanPicture(ScanBuf *b)
 			if (code == CODE_PICTURE) {
 				int k, index;
 				start = p - b->data;
-				k = -1;
+				k = findStamp(b, start);
 				type = (p[5] >> 3) & 7; /* picture_coding_type */
-				for (i = 0; i < b->tsCount; i++) {
-					int off = start + b->size - b->timestamps[i].pos;
-					int len = b->timestamps[i].len;
-					if (off % b->size < len) {
-						k = i;
-						break;
-					}
-				}
 				p += START_CODE_SIZE;
-				if (k < 0)
-					for (i = 0; i < b->tsCount; i++)
-						DPRINTF(("%d %d\n", b->timestamps[i].pos, b->timestamps[i].len));
-				if (b->timestamps[k].filePos == b->last.filePos)
-					index = b->last.index + 1;
-				else
-					index = 0;
-				*(TimeStamp *)&b->last = ((TimeStamp *)b->timestamps)[k];
-				b->last.index = index;
-				if (type == I_TYPE)
-					active = 1;
-				else if (type != P_TYPE) {
-					if (type != B_TYPE) {
-						if (type == D_TYPE)
-							active = 0;
-					} else
+				if (k >= 0) {
+					if (b->timestamps[k].filePos == b->last.filePos)
+						index = b->last.index + 1;
+					else
+						index = 0;
+					*(TimeStamp *)&b->last = ((TimeStamp *)b->timestamps)[k];
+					b->last.index = index;
+					if (type == I_TYPE || type == P_TYPE || type == B_TYPE)
 						active = 1;
-				} else
-					active = 1;
+				}
 			} else
 				p += START_CODE_SIZE;
 		} else
@@ -264,16 +232,9 @@ static void advanceScan(ScanBuf *b)
 			int i, j, first;
 			memcpy(b->temp, b->data + b->keepStart, b->keepSize);
 			memcpy(b->data, b->temp, b->keepSize);
-			first = -1;
-			for (i = 0; i < b->tsCount; i++) {
-				int off = b->keepStart + b->size - b->timestamps[i].pos;
-				int len = b->timestamps[i].len;
-				if (off % b->size < len) {
-					first = i;
-					break;
-				}
-			}
-			/* NOTE: bug: first is -1 when no time stamp covers the kept bytes */
+			first = findStamp(b, b->keepStart);
+			if (first < 0)
+				first = b->tsCount; /* no time stamp to keep */
 			for (i = first, j = 0; i < b->tsCount; j++, i++) {
 				b->timestamps[j].pts = b->timestamps[i].pts;
 				b->timestamps[j].dts = b->timestamps[i].dts;
@@ -297,22 +258,7 @@ static void advanceScan(ScanBuf *b)
 			if (g_movieStatus.state == MOVIE_STATE_FAST_REVERSE || g_stepBackStatus == STEPBACK_SCAN) {
 				int i, first;
 				memcpy(b->temp, b->data, b->keepSize);
-				first = -1;
-				for (i = 0; i < b->tsCount; i++) {
-					volatile TimeStamp *stamp = &b->timestamps[i];
-					int end = b->keepSize - 1;
-					int start = b->timestamps[i].pos;
-					int size = b->size;
-					int off = end + size - start;
-					int len = stamp->len;
-					if (off % b->size < len) {
-						first = i;
-						break;
-					}
-				}
-				if (first < 0)
-					for (i = 0; i < b->tsCount; i++)
-						DPRINTF(("%d %d\n", b->timestamps[i].pos, b->timestamps[i].len));
+				first = findStamp(b, b->keepSize - 1);
 				b->savedCount = 0;
 				for (i = 0; i <= first; i++) {
 					((TimeStamp *)b->saved)[b->savedCount] = ((TimeStamp *)b->timestamps)[i];

@@ -28,8 +28,8 @@ int audioDecCreate(AudioDec *a)
 {
 	pthread_mutex_init(&a->lock, 0);
 	a->state = AUDIO_IDLE;
-	a->fd = 0;
-	a->mixer = 0;
+	a->fd = -1;
+	a->mixer = -1;
 	a->block = 0;
 	a->type = AUDIO_TYPE_PSS;
 	a->data = 0;
@@ -55,25 +55,20 @@ int audioDecInit(AudioDec *a, unsigned char *data, int size, unsigned char *mono
 {
 	if (g_movieSpec.useExternalDsp) {
 		if (g_movieSpec.dsp < 0) {
-			/* NOTE: bug: unlocks a mutex it does not hold (undefined in POSIX), here and below */
-			pthread_mutex_unlock(&a->lock);
 			return -1;
 		}
 		a->fd = g_movieSpec.dsp;
 	} else {
 		a->fd = open("/dev/dsp2", O_WRONLY);
 		if (a->fd < 0) {
-			pthread_mutex_unlock(&a->lock);
 			return -1;
 		}
 	}
 	a->mixer = open("/dev/mixer", O_WRONLY);
 	if (a->mixer < 0) {
-		pthread_mutex_unlock(&a->lock);
 		return -1;
 	}
 	if (setupDsp(a->fd)) {
-		pthread_mutex_unlock(&a->lock);
 		return -1;
 	}
 	ioctl(a->fd, SNDCTL_DSP_GETBLKSIZE, &a->block);
@@ -307,14 +302,15 @@ static void setPcmVolume(AudioDec *a, int volume)
 	ioctl(a->mixer, SOUND_MIXER_WRITE_PCM, &v);
 }
 
-/* Reads the audio header of the stream; only PCM at 48 kHz with a 512-byte interleave is played. */
+/* Reads the audio header of the stream; only mono or stereo PCM at 48 kHz with a 512-byte interleave is played. */
 int audioDecReadHeader(AudioDec *a, unsigned char *p)
 {
 	pthread_mutex_lock(&a->lock);
 	memcpy(&a->header, p, sizeof(a->header));
 	memcpy(&a->body, p + sizeof(a->header), sizeof(a->body));
 	if (a->header.format != PSS_AUDIO_PCM || a->header.rate != AUDIO_RATE
-	    || a->header.interleave != AUDIO_INTERLEAVE) {
+	    || a->header.interleave != AUDIO_INTERLEAVE
+	    || (a->header.channels != PSS_AUDIO_MONO && a->header.channels != PSS_AUDIO_STEREO)) {
 		g_movieStatus.error = MOVIE_ERR_AUDIO;
 		g_abort = 1;
 		pthread_mutex_unlock(&a->lock);

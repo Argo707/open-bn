@@ -67,7 +67,7 @@ static void *allocDma(int size, int *fd, unsigned *pages)
 		p = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, *fd, 0);
 		ioctl(*fd, PS2IOC_PHYSADDR, pages);
 	}
-	if (p == MAP_FAILED) /* NOTE: bug: a NULL from the callback is not caught */
+	if (p == MAP_FAILED || p == NULL)
 		return NULL;
 	memset(p, 0, size);
 	return p;
@@ -140,20 +140,25 @@ int memDmaMemFree(void)
 	dbg_alloc_flg = 1;
 	if (freeDma(g_mpegWork_addr, g_mpegWork_size, g_mpegWork_memFd) < 0)
 		return -1;
+	g_mpegWork_addr = NULL;
 	dbg_alloc_flg = 1;
 	if (freeDma(g_vibuf_addr, g_vibuf_size, g_vibuf_memFd) < 0)
 		return -1;
+	g_vibuf_addr = NULL;
 	dbg_alloc_flg = 1;
 	for (i = 0; i < VO_BUF_SIZE; i++) {
 		if (freeDma(g_vodata_addr[i], g_vodata_size, g_vodata_memFd[i]) < 0)
 			return -1;
+		g_vodata_addr[i] = NULL;
 	}
 	dbg_alloc_flg = 1;
 	if (freeDma(g_packet_addr, g_packet_size, g_packet_memFd) < 0)
 		return -1;
+	g_packet_addr = NULL;
 	dbg_alloc_flg = 1;
 	if (freeDma(g_dmatag_addr, g_dmatag_size, g_dmatag_memFd) < 0)
 		return -1;
+	g_dmatag_addr = NULL;
 	return 0;
 }
 

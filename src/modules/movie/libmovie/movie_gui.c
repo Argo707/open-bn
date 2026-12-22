@@ -207,7 +207,7 @@ static void *allocDma(int size, int *fd, unsigned *pages)
 		p = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, *fd, 0);
 		ioctl(*fd, PS2IOC_PHYSADDR, pages);
 	}
-	if (p == MAP_FAILED) /* NOTE: bug: a NULL from the callback is not caught */
+	if (p == MAP_FAILED || p == NULL)
 		return NULL;
 	memset(p, 0, size);
 	return p;
@@ -344,15 +344,21 @@ int movieguiDmaMemFree(void)
 {
 	int i;
 
-	for (i = 0; i < GUI_BUFFERS; i++)
+	for (i = 0; i < GUI_BUFFERS; i++) {
 		if (freeDma(g_gui_packet_addr[i], g_gui_packet_size, g_gui_packet_memFd[i]) < 0)
 			return -1;
-	for (i = 0; i < GUI_BUFFERS; i++)
+		g_gui_packet_addr[i] = NULL;
+	}
+	for (i = 0; i < GUI_BUFFERS; i++) {
 		if (freeDma(g_gui_dmatag_addr[i], g_gui_dmatag_size, g_gui_dmatag_memFd[i]) < 0)
 			return -1;
-	for (i = 0; i < GUI_TEX_COUNT; i++)
+		g_gui_dmatag_addr[i] = NULL;
+	}
+	for (i = 0; i < GUI_TEX_COUNT; i++) {
 		if (freeDma(g_gui_tex_addr[i], g_gui_tex_size, g_gui_tex_memFd[i]) < 0)
 			return -1;
+		g_gui_tex_addr[i] = NULL;
+	}
 	return 0;
 }
 

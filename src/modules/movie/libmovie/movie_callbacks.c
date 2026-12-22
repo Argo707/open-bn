@@ -45,7 +45,7 @@ int videoCallback(sceMpeg *mpeg, sceMpegCbDataStr *str, void *arg)
 		} else if (pos == g_fileRange.last)
 			len = g_fileRange.lastLength;
 	}
-	if (!len)
+	if (len <= 0)
 		return 1;
 	first = b->data + b->size - src;
 	if (len < first)
@@ -90,9 +90,9 @@ int videoCallback(sceMpeg *mpeg, sceMpegCbDataStr *str, void *arg)
 		}
 		packetAddTmpPacket(&g_moviePacketInfo, PACKET_VIDEO, pos, copied, str->pts, str->dts);
 		if (g_movieStatus.state == MOVIE_STATE_PLAY && !g_firstSeqHeadIsScaned) {
-			/* NOTE: bug: scans all the room the ring had, not only the bytes copied */
-			scanFirstSequence(p0, n0, pos);
-			scanFirstSequence(p1, n1, pos + n0);
+			int head = copied < n0 ? copied : n0;
+			scanFirstSequence(p0, head, pos);
+			scanFirstSequence(p1, copied - head, pos + head);
 		}
 	}
 	if (!copied)
@@ -116,6 +116,8 @@ int pcmCallback(sceMpeg *mpeg, sceMpegCbDataStr *str, void *arg)
 	if (g_movieStatus.state == MOVIE_STATE_FAST_FORWARD || g_movieStatus.state == MOVIE_STATE_FAST_REVERSE
 	    || g_movieStatus.state == MOVIE_STATE_SLOW_FORWARD || g_movieStatus.state == MOVIE_STATE_SLOW_REVERSE)
 		play = 0;
+	if (str->len <= (audioDec.type == AUDIO_TYPE_PSS ? PSS_AUDIO_SUBHEADER : 0))
+		return 1;
 	p0 = 0;
 	p1 = 0;
 	n0 = 0;
@@ -146,7 +148,7 @@ int pcmCallback(sceMpeg *mpeg, sceMpegCbDataStr *str, void *arg)
 			src -= b->size;
 		len = str->len - PSS_AUDIO_SUBHEADER;
 		if (pos == r->firstAudio) {
-			if (len < sizeof(PssAudioHeader) + sizeof(PssAudioBody)
+			if (len < (int)(sizeof(PssAudioHeader) + sizeof(PssAudioBody))
 			    || audioDecReadHeader(&audioDec, src) < 0) {
 				g_movieStatus.error = MOVIE_ERR_AUDIO;
 				g_abort = 1;

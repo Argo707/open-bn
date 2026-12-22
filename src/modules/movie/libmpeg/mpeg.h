@@ -131,6 +131,7 @@ int sceMpegGetPictureRAW8xy(sceMpeg *mpeg, void *image, int x, int y);
 void sceMpegSetDecodeMode(sceMpeg *mpeg, int limitI, int limitP, int limitB);
 void sceMpegGetDecodeMode(sceMpeg *mpeg, int *limitI, int *limitP, int *limitB);
 int sceMpegIsEnd(sceMpeg *mpeg);
+int sceMpegIsTooLarge(sceMpeg *mpeg);
 int sceMpegIsRefBuffEmpty(sceMpeg *mpeg);
 int sceMpegReset(sceMpeg *mpeg);
 int sceMpegClearRefBuff(sceMpeg *mpeg);

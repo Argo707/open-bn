@@ -288,7 +288,8 @@ sceMpegStrCallback sceMpegAddStrCallback(sceMpeg *mpeg, int type, int channel, s
 		streams[i].mask = _strmap[type].mask;
 		streams[i].func = func;
 		streams[i].arg = arg;
-		d->streamCount++; /* NOTE: bug: also when an existing stream is replaced */
+		if (i == d->streamCount)
+			d->streamCount++;
 	}
 	return previous;
 }

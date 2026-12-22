@@ -102,6 +102,8 @@ static void *allocDma(int size, unsigned *table)
 		} else
 			ptr = DMemAlloc(size);
 	}
+	if (!ptr)
+		return 0;
 	DMemInfo *info = DMemFindHitArea((int)ptr);
 	int i = 0;
 	for (int addr = (int)ptr; addr < (int)ptr + size; addr += DMA_PAGE_SIZE)
@@ -128,16 +130,19 @@ static int freeDma(void *ptr, int size)
 	return DMemFree(ptr);
 }
 
-/* Stops the sound library and the IPU texture loader of the program and starts libmovie. */
-static void initMovie()
+/*
+ * Stops the sound library and the IPU texture loader of the program and starts libmovie; returns -1 without the memory
+ * for it. termMovie undoes it in both cases.
+ */
+static int initMovie()
 {
 	bnDspExit();
 	bt2IpuTerm();
 	movieInitializeMovie();
 	movieSetDmaMemAllocCallback(allocDma);
 	movieSetDmaMemFreeCallback(freeDma);
-	movieDmaMemAlloc();
 	initialized = 1;
+	return movieDmaMemAlloc();
 }
 
 static void termMovie()
@@ -246,17 +251,26 @@ static void unmountMovie(string url)
 	}
 }
 
-/* Fills spec for entry index of the play list; returns -1 if the sound output is not open. */
+/*
+ * Fills spec for entry index of the play list, mounting its partition (see unmountMovie); returns -1, with nothing
+ * mounted, if the movie has no path, or a too long one, or if the sound output is not open.
+ */
 static int setupMovie(MovieSpec *spec, int index, int waitAtEnd, int startMode)
 {
-	memset(spec, 0, sizeof(spec)); /* NOTE: bug: clears only the size of a pointer */
+	memset(spec, 0, sizeof(*spec));
 	string url = playlist[index];
 	int mounted;
-	string path = mountMovie(url, &mounted);
-	strcpy(spec->name, path.c_str());
-	spec->mounted = mounted;
 	if (g_dspFd < 0)
 		return -1;
+	string path = mountMovie(url, &mounted);
+	if (path.empty())
+		return -1;
+	if (path.size() >= sizeof(spec->name)) {
+		unmountMovie(url);
+		return -1;
+	}
+	strcpy(spec->name, path.c_str());
+	spec->mounted = mounted;
 	spec->useExternalDsp = 1;
 	spec->dsp = g_dspFd;
 	spec->waitAtEnd = waitAtEnd;
@@ -656,12 +670,16 @@ static cell AMX_NATIVE_CALL n_moviePlay(AMX *amx, cell *params)
 		return 0;
 	}
 	MovieSpec spec;
-	initMovie();
 	currentMovie = params[1];
-	setupMovie(&spec, currentMovie, 1, 0);
-	movieStart(&spec);
-	int result = play_loop();
+	if (setupMovie(&spec, currentMovie, 1, 0) < 0)
+		return MOVIE_ERR_START;
+	int result = MOVIE_ERR_START;
+	if (initMovie() >= 0) {
+		movieStart(&spec);
+		result = play_loop();
+	}
 	termMovie();
+	unmountMovie(playlist[currentMovie]);
 	return result;
 }
 
@@ -764,7 +782,8 @@ static void readTime(thJob *job)
 	job->m_int[1] = seconds / 3600;
 	job->m_int[2] = seconds % 3600 / 60;
 	job->m_int[3] = seconds % 60;
-	unmountMovie(url);
+	if (!path.empty())
+		unmountMovie(url);
 }
 
 static bool readTimeDone(thJob *job, void *arg)

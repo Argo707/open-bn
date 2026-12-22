@@ -106,6 +106,8 @@ void DecodeThreadEntry(void *arg)
 			if (g_abort)
 				break;
 			if (result < 0) {
+				if (sceMpegIsTooLarge(mpeg))
+					movieSetMovieErr(MOVIE_ERR_SIZE);
 				g_abort = 1;
 				break;
 			}

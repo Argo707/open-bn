@@ -5,7 +5,6 @@
 
 #include "movie_data.h"
 #include "movie_debug.h"
-#include <stdlib.h>
 
 #define FAR_DISTANCE (1000LL * 1024 * 1024 * 1024) /* more than any distance in a file */
 
@@ -87,8 +86,10 @@ void packetAddTmpPacket(MoviePacketInfo *f, int type, long long pos, int size, l
 	p.size = size;
 	p.pts = pts;
 	p.dts = dts;
-	f->tmp[f->tmpNum] = p;
-	f->tmpNum++;
+	if (f->tmpNum < f->tmpMax) {
+		f->tmp[f->tmpNum] = p;
+		f->tmpNum++;
+	}
 	if (type == PACKET_AUDIO)
 		f->audio = 1;
 	pthread_mutex_unlock(&f->lock);
@@ -279,7 +280,15 @@ int packetGetIndex(MoviePacketInfo *f, long long pos)
 	return found;
 }
 
-/* Sets out to the newest audio packet at or before the audio offset, else to the audio packet nearest pos. */
+static long long distance(long long a, long long b)
+{
+	return a > b ? a - b : b - a;
+}
+
+/*
+ * Sets out to the newest audio packet at or before the audio offset, else to the audio packet nearest pos. Returns 0
+ * when the table has no audio packet.
+ */
 int packetGetRestartAudioPacket(MoviePacketInfo *f, MoviePacket *out, long long offset, long long pos)
 {
 	int i, last, found = -1, nearest = -1;
@@ -295,8 +304,7 @@ int packetGetRestartAudioPacket(MoviePacketInfo *f, MoviePacket *out, long long 
 				found = k;
 				break;
 			}
-			/* abs() takes an int: a distance of 2 GB or more would be cut to 32 bits */
-			dist = abs(f->packets[k].position - pos);
+			dist = distance(f->packets[k].position, pos);
 			if (dist < min) {
 				min = dist;
 				nearest = k;
@@ -305,13 +313,13 @@ int packetGetRestartAudioPacket(MoviePacketInfo *f, MoviePacket *out, long long 
 	}
 	if (found >= 0)
 		*out = f->packets[found];
-	else
+	else if (nearest >= 0)
 		*out = f->packets[nearest];
 	pthread_mutex_unlock(&f->lock);
-	return 1;
+	return found >= 0 || nearest >= 0;
 }
 
-/* Sets out to the audio packet nearest pos in the file. */
+/* Sets out to the audio packet nearest pos in the file; returns 0 when the table has none. */
 int packetGetRestartAudioPacket2(MoviePacketInfo *f, MoviePacket *out, long long pos)
 {
 	int i, last, nearest = -1;
@@ -322,15 +330,15 @@ int packetGetRestartAudioPacket2(MoviePacketInfo *f, MoviePacket *out, long long
 	for (i = 0; i < f->num; i++) {
 		int k = (last - i + f->maxNum) % f->maxNum;
 		if (f->packets[k].type == PACKET_AUDIO) {
-			/* abs() takes an int: a distance of 2 GB or more would be cut to 32 bits */
-			long long dist = abs(f->packets[k].position - pos);
+			long long dist = distance(f->packets[k].position, pos);
 			if (dist < min) {
 				min = dist;
 				nearest = k;
 			}
 		}
 	}
-	*out = f->packets[nearest];
+	if (nearest >= 0)
+		*out = f->packets[nearest];
 	pthread_mutex_unlock(&f->lock);
-	return 1;
+	return nearest >= 0;
 }

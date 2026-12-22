@@ -64,6 +64,12 @@ int ReadOneUnit(StrFile *f, int throttle)
 		int n = chunk;
 		while (n > 0) {
 			int bytes = strFileRead(f, p, n);
+			if (bytes <= 0) {
+				movieSetMovieErr(MOVIE_ERR_READ); /* also at an unexpected end of the file */
+				g_demux.state = DEMUX_ERROR; /* the end codes free the decoder */
+				strFileUnlockAccess(f);
+				return -1;
+			}
 			n -= bytes;
 			p += bytes;
 		}

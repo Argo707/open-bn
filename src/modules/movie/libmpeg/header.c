@@ -24,6 +24,11 @@
 #define PRED_LUMA_LINE_SHIFT 5   /* a luma line of the prediction: 16 halfwords */
 #define PRED_CHROMA_LINE_SHIFT 4 /* a chroma line: 8 halfwords */
 
+/* The clobber list of inline assembly that calls a C function: all the registers a call may change. */
+#define CALL_CLOBBERS \
+	"$2", "$3", "$4", "$5", "$6", "$7", "$8", "$9", "$10", "$11", "$12", "$13", "$14", "$15", "$24", "$25", "$31", \
+	    "hi", "lo", "memory"
+
 static inline void writeCommand(unsigned cmd)
 {
 	ps2ipu_regs[IPU_CMD] = cmd;
@@ -356,7 +361,7 @@ static inline void storeIntra(MpegDecoder *d)
  BDEC_CLIP_SECOND
  BDEC_RETRY
  : : "r"(d),"r"(ps2ipu_regs),"r"(d->mbDest)
- : "$2","$3","$4","$5","$16","$17","$18","$19","$25","memory");
+ : CALL_CLOBBERS,"$16","$17","$18","$19");
 }
 
 static inline void storePrediction(MpegDecoder *d)
@@ -422,7 +427,7 @@ static inline void storeResidual(MpegDecoder *d)
  "ppacb $3,$2,$3\n"
  BDEC_RETRY
  : : "r"(d),"r"(ps2ipu_regs),"r"(d->mbDest),"r"(d->scratch)
- : "$2","$3","$4","$5","$6","$16","$17","$18","$19","$20","$25","memory");
+ : CALL_CLOBBERS,"$16","$17","$18","$19","$20");
 }
 
 /* clang-format on */
@@ -882,8 +887,7 @@ static inline void readBits(MpegDecoder *d)
 	                 ".set pop"
 	    : "=m"(d->refreshBits), "=m"(d->bitBuffer), "=&r"(status)
 	    : "m"(d->owner)
-	    : "$2", "$4", "$5", "$6", "$7", "$8", "$9", "$10", "$11", "$12", "$13", "$14", "$15", "$24", "$25", "$31",
-	    "hi", "lo", "memory");
+	    : CALL_CLOBBERS);
 }
 
 /* Returns the next bits (at most 32) of the bitstream without consuming them. */
@@ -955,6 +959,8 @@ int _nextHeader(MpegDecoder *d)
 		switch (code) {
 		case SEQUENCE_HEADER_CODE:
 			_sequenceHeader(d);
+			if (d->end)
+				return -1;
 			break;
 		case GROUP_START_CODE:
 			_groupOfPicturesHeader(d);

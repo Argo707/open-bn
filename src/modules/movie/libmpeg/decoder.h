@@ -185,6 +185,7 @@ struct MpegDecoder {
 	int loadIntra, loadNonIntra;
 	int mpeg2;
 	sceMpeg *owner;
+	int tooLarge; /* the work area cannot hold three pictures of this size */
 };
 
 /* mpeg.c */

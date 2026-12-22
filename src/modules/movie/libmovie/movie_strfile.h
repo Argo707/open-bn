@@ -40,7 +40,6 @@ typedef struct {
 } StrFile;
 
 void GetFileExtention(char *ext, const char *name);
-void GetFileExtention2(char *path, char *ext, char *base, const char *name);
 int strFileInitStrFile(StrFile *f, const char *name, int mode);
 int strFileTerm(StrFile *f);
 int strFileOpenAndGetFileSize(StrFile *f);
