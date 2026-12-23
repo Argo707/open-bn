@@ -59,6 +59,9 @@ hdd_device_t hddDevices[HDD_MAX_DEVICES] = {
 /* One free partition per power-of-two size. */
 #define EMPTY_BLOCK_SIZES   32
 
+/* 8MB partition size to fill gap before new partition if it doesn't hit the 128 MB mark */
+#define APA_GAP_PARTSIZE    0x4000
+
 /* parts[0].start of a list opened with dopen(), after its last partition */
 #define DREAD_END           ((u_int)-1)
 
@@ -368,7 +371,7 @@ static apa_cache_t *apaAddPartitionHere(int device, apa_params_t *params, u_int 
 		return NULL;
 	}
 	while (part_end % params->size) {
-		for (i = params->size / 2; i >= APA_MIN_PARTSIZE; i /= 2) {
+		for (i = params->size / 2; i >= APA_GAP_PARTSIZE; i /= 2) {
 			if (part_end % i == 0) {
 				clink_new = NewEmpty(device, part_end, 0, clink_this->header->start, i);
 				apaSetNext(clink_this, part_end);
@@ -379,6 +382,14 @@ static apa_cache_t *apaAddPartitionHere(int device, apa_params_t *params, u_int 
 				clink_this = clink_new;
 				break;
 			}
+		}
+		if (i < APA_GAP_PARTSIZE) {
+			/* the end is not multiple of 8 MB: no free partition can fill the gap,
+				give up instead of looping forever */
+			*err = -ENOSPC;
+			hdd_bput(clink_this);
+			hdd_bput(clink_next);
+			return NULL;
 		}
 	}
 	if ((clink_new = apaFillHeader(device, params, part_end, 0, clink_this->header->start, params->size, err))
@@ -1185,6 +1196,42 @@ static iop_device_t hddFioDev = {
 	&hddOps,
 };
 
+/* APA-Jail of the PSBBN Definitive Patch: the first sector carries the signature "APAJ-A2" and a DOS partition
+   table whose first partition (type 0x17) holds the APA partitions; the RECOVERY and exFAT partitions follow it. A new
+   APA partition must end before them, so the end of that first partition becomes the end of the disk for the APA
+   partitions. Without APA-Jail, or with a table that does not fit the disk, the size of the disk is kept. */
+#define APAJAIL_MAGIC_OFFSET 224
+#define DOS_PART_TABLE       446
+#define DOS_TYPE_APA         0x17
+
+static u_int GetLE32(const u_char *p)
+{
+	return p[0] | p[1] << 8 | p[2] << 16 | (u_int)p[3] << 24;
+}
+
+static u_int apaJailLimit(int device, u_int totalLBA)
+{
+	u_char buf[APA_SECTOR_SIZE];
+	u_char *entry = buf + DOS_PART_TABLE;
+	u_int start, count, end;
+
+	if (apaAtaIO(device, buf, APA_SECTOR_MBR, 1, ATA_DIR_READ) != 0) {
+		return totalLBA;
+	}
+	if (memcmp(buf + APAJAIL_MAGIC_OFFSET, "APAJ-A2", 8) != 0 || buf[510] != 0x55 || buf[511] != 0xAA
+	    || entry[4] != DOS_TYPE_APA) {
+		return totalLBA;
+	}
+	start = GetLE32(entry + 8);
+	count = GetLE32(entry + 12);
+	end = start + count;
+	if (count == 0 || end < start || end >= totalLBA) {
+		return totalLBA;
+	}
+	printf("hdd: APA-Jail: APA partitions end at sector %u of %u\n", end, totalLBA);
+	return end;
+}
+
 static int usage(void)
 {
 	printf("hdd: error: Usage: %s [-o <maxopen>]\n", progname);
@@ -1272,6 +1319,7 @@ int hdd_main(int argc, char *argv[])
 			}
 			if (IsFormatted(i, &hddDevices[i].format)) {
 				hddDevices[i].status--;
+				hddDevices[i].totalLBA = apaJailLimit(i, hddDevices[i].totalLBA);
 			}
 		}
 	}

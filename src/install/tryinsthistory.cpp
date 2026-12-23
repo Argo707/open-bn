@@ -297,9 +297,9 @@ int GetTotalUsedSectorCount(char *path)
 
 /* Number of 128 MB partitions that fit between the end of the last partition of devPath and the end of the disk
    (one that would end exactly at the end of the disk is not counted). A new partition goes after the last one, at a
-   multiple of its size, and pfsd fills the gap with free partitions of 128 MB and up: it can only do so from an end at
-   a multiple of 128 MB. From any other end none is counted: pfsd could not make the partition there either, its gap
-   filling never ends (a disk with partitions under 128 MB, made by another tool). */
+   multiple of its size, and pfsd fills the gap with free partitions. If last partition doesn't end at a multiple of 
+   128 MB, start counting from the next multiple of 128 MB as the free partitions before it are too small for a new 
+   partition.*/
 int try_GetUnusedPartitionCount(char *devPath)
 {
 	int diskSectors = scepfsDevctl(devPath, HDIOC_TOTALSECTOR, 0, 0, 0, 0);
@@ -308,8 +308,7 @@ int try_GetUnusedPartitionCount(char *devPath)
 
 	if (end < 0)
 		return -1;
-	if (end % APA_MIN_PART_SECTORS != 0)
-		return 0;
+	end = (end + APA_MIN_PART_SECTORS - 1) / APA_MIN_PART_SECTORS * APA_MIN_PART_SECTORS;
 	for (end += APA_MIN_PART_SECTORS; end < diskSectors; end += APA_MIN_PART_SECTORS)
 		count++;
 	return count;
